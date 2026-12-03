@@ -9,6 +9,11 @@
 // loads one self-contained module and gives React as `ctx.react`.
 //
 // The session has no Buzz tools yet: its final text is posted as its reply.
+//
+// A reply may carry a card (see CARD_LANG below): one fenced block whose body
+// is JSON, followed by the plain numbered list that stands in for it on any
+// client without this plugin. A card button asks the session a question and
+// nothing more: Causeway approvals are passkey-granted in its own dashboard.
 
 export const inject = ["agents", "host", "react"];
 
@@ -28,19 +33,28 @@ export const DEFAULT_CONFIG = Object.freeze({
   workspace: "",
   instructions: "",
   scope: "thread",
+  dashboard: "",
 });
 export const NO_WORKSPACE =
   "This Causeway agent has no project folder. Choose one in its Settings.";
 const MISSING =
   "causeway-acp was not found (Buzz searches ~/.local/bin first). Install or update Causeway on this computer, then try again.";
 
+/** A dashboard address an approval link is allowed to open: an http(s) origin
+ * and nothing else, so a path, a query or a space cannot ride along. */
+export const validDashboard = (url) => /^https?:\/\/[^\s/?#]+\/?$/i.test(String(url ?? "").trim());
+
 export function config(raw) {
   const value = raw && typeof raw === "object" ? raw : {};
+  const dashboard = String(value.dashboard ?? "").trim().replace(/\/+$/, "");
   return {
     workspace: typeof value.workspace === "string" ? value.workspace : "",
     instructions:
       typeof value.instructions === "string" ? value.instructions : "",
     scope: value.scope === "channel" ? "channel" : "thread",
+    // Invalid settings are dropped rather than kept: an address this plugin
+    // then refuses to open would be a dead Approve button with no reason.
+    dashboard: validDashboard(dashboard) ? dashboard : "",
   };
 }
 
@@ -62,6 +76,274 @@ export function answersAtTopLevel(delivery, conversation, scope) {
 
 const message = (error) =>
   error instanceof Error ? error.message : String(error);
+
+/* ---------------- cards ---------------- */
+
+/** The fence a reply uses: ```causeway-card then JSON then ```. */
+export const CARD_LANG = "causeway-card";
+
+/** Caps on one card. A string over its cap, or a block over the row, action or
+ * body count, is not a card: it renders as the text it was written as. */
+export const CARD_LIMITS = Object.freeze({
+  body: 4000,
+  title: 120,
+  rows: 12,
+  label: 48,
+  value: 240,
+  actions: 6,
+  actionLabel: 32,
+  /** A button's link: a full deep link, and never longer than this. */
+  link: 400,
+  /** Buttons drawn under the card; the rest stay in the reply's list. */
+  buttons: 3,
+});
+
+const TONES = ["info", "good", "warn", "bad"];
+const STATES = ["", "good", "warn", "bad", "muted"];
+const ACTION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,31}$/;
+const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+const OPEN = /^[ \t]*```+[ \t]*causeway-card[ \t]*$/i;
+const CLOSE = /^[ \t]*```+[ \t]*$/;
+
+/** A payload string as display text: control characters gone, and undefined
+ * unless it is a non-empty string of at most `max` characters. */
+function display(value, max) {
+  if (typeof value !== "string") return undefined;
+  const clean = value.replace(CONTROL, " ").trim();
+  return clean && clean.length <= max ? clean : undefined;
+}
+
+const blank = (value) => value === undefined || value === null;
+const oneLine = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
+
+/** A Causeway approval request's id: base64url of twelve random bytes. Anything
+ * else is not an id, and a card that carries one is not an approval card. */
+const REQUEST_ID = /^[A-Za-z0-9_-]{12,64}$/;
+
+/** What an approval action does: open the request in the dashboard, or withdraw
+ * it. Neither can approve anything. */
+const ACTIONS = ["open", "withdraw"];
+
+/** How often an approval card asks for its request's state, in ms. A request
+ * lives ten minutes and settles the moment the operator decides, so this is the
+ * difference between a card that follows along and one that lies for ten. */
+const APPROVAL_POLL_MS = 5000;
+
+/** Sent with a session's first prompt, so a Buzz-hosted session can draw a
+ * card with no configuration. Once: the session keeps it. */
+export const CARD_CONVENTION = [
+  "A reply here may carry one card, which Buzz draws under it as a titled box with buttons.",
+  "When the operator has to choose, end the reply with a fenced block whose info string is",
+  "causeway-card and whose body is JSON:",
+  '{"title": "Restore causeway?", "tone": "warn", "rows": [{"label": "Rollback", "value": "sha 4f2c1a9", "state": "good"}], "actions": [{"id": "restore", "label": "Restore"}]}',
+  "then the same actions as a numbered list, for clients that cannot draw it.",
+  "title is required; tone (info, good, warn or bad), rows and their value and state are",
+  "optional; give at most 3 actions, with ids of letters, digits, dot, colon, underscore or dash.",
+  "When a tool's answer carries a `card` field, end the reply with that block VERBATIM and its",
+  "numbered list: it is already written for you, and only that block's buttons work.",
+  "A card button only sends the operator's choice back to you as a message, EXCEPT on an approval",
+  "card (one with a `request`): its Deny withdraws the request, and its Approve opens Causeway's",
+  "dashboard, where the passkey is. Nothing in Buzz can approve anything, so never write a card",
+  "that claims it can.",
+].join("\n");
+
+/** A card's id, from its body alone, so the message that carries it and the
+ * session that wrote it agree without either being told. */
+export function cardIdFor(body) {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < body.length; index++) {
+    hash ^= body.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `c${hash.toString(36)}`;
+}
+
+/** The link an approval card's Approve opens, or "" when this card's link is not
+ * this Causeway dashboard. `bases` are the origins that ARE the dashboard: the
+ * agent's own setting, and the address the daemon reported for itself (its
+ * reachable one where it has a TLS domain, else loopback) — never the URL the card
+ * text carries, because a model writes that text and a card that looks trusted is
+ * exactly what a phishing link needs. The only accepted link, on either origin, is
+ * the deep link for this very request. */
+export function approvalLink(card, action, bases) {
+  if (!card?.request) return "";
+  const roots = (Array.isArray(bases) ? bases : [bases])
+    .map((base) => String(base ?? "").trim().replace(/\/+$/, ""))
+    .filter((root) => /^https?:\/\/[^\s/?#]+$/i.test(root));
+  if (!roots.length) return "";
+  const given = oneLine(action?.link);
+  for (const root of roots) {
+    const want = `${root}/?request=${card.request}`;
+    if (!given || given === want) return want;
+  }
+  return "";
+}
+
+/** The card a fenced body describes, or undefined when it does not describe
+ * one. Never throws: anything it cannot read is not a card. */
+export function cardOf(body) {
+  const source = typeof body === "string" ? body.trim() : "";
+  if (!source || source.length > CARD_LIMITS.body) return undefined;
+  let value;
+  try {
+    value = JSON.parse(source);
+  } catch {
+    return undefined;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const title = display(value.title, CARD_LIMITS.title);
+  if (!title) return undefined;
+  // An approval card names ONE request, and its buttons act on that one: the id
+  // travels on the card, so no button can point at a different request.
+  let request;
+  if (!blank(value.request)) {
+    if (typeof value.request !== "string" || !REQUEST_ID.test(value.request))
+      return undefined;
+    request = value.request;
+  }
+  const rows = [];
+  const rawRows = blank(value.rows) ? [] : value.rows;
+  if (!Array.isArray(rawRows) || rawRows.length > CARD_LIMITS.rows)
+    return undefined;
+  for (const row of rawRows) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return undefined;
+    const label = display(row.label, CARD_LIMITS.label);
+    if (!label) return undefined;
+    let text = "";
+    if (!blank(row.value)) {
+      text = display(row.value, CARD_LIMITS.value);
+      if (text === undefined) return undefined;
+    }
+    rows.push({
+      label,
+      value: text,
+      state: STATES.includes(row.state) ? row.state : "",
+    });
+  }
+  const actions = [];
+  const rawActions = blank(value.actions) ? [] : value.actions;
+  if (!Array.isArray(rawActions) || rawActions.length > CARD_LIMITS.actions)
+    return undefined;
+  for (const action of rawActions) {
+    if (!action || typeof action !== "object" || Array.isArray(action))
+      return undefined;
+    if (typeof action.id !== "string" || !ACTION_ID.test(action.id))
+      return undefined;
+    if (actions.some((seen) => seen.id === action.id)) return undefined;
+    const label = display(action.label, CARD_LIMITS.actionLabel);
+    if (!label) return undefined;
+    const kept = { id: action.id, label };
+    if (!blank(action.do)) {
+      if (!request || !ACTIONS.includes(action.do)) return undefined;
+      kept.do = action.do;
+      if (!blank(action.link)) {
+        const link = display(action.link, CARD_LIMITS.link);
+        if (link === undefined) return undefined;
+        kept.link = link;
+      }
+    }
+    actions.push(Object.freeze(kept));
+  }
+  return Object.freeze({
+    id: cardIdFor(source),
+    title,
+    tone: TONES.includes(value.tone) ? value.tone : "info",
+    request,
+    rows: Object.freeze(rows),
+    actions: Object.freeze(actions),
+    buttons: Object.freeze(actions.slice(0, CARD_LIMITS.buttons)),
+    more: Object.freeze(actions.slice(CARD_LIMITS.buttons)),
+  });
+}
+
+/** Splits a message into plain text runs and the cards it carries. A block
+ * that is not a card stays in the text, so a client shows what was written. */
+export function parseCards(text) {
+  const source = typeof text === "string" ? text : "";
+  const segments = [];
+  const cards = [];
+  const all = [];
+  let at = 0;
+  while (at <= source.length) {
+    const end = source.indexOf("\n", at);
+    all.push({ start: at, stop: end < 0 ? source.length : end });
+    if (end < 0) break;
+    at = end + 1;
+  }
+  let plain = 0;
+  for (let index = 0; index < all.length; index++) {
+    const line = all[index];
+    if (!OPEN.test(source.slice(line.start, line.stop))) continue;
+    let close = -1;
+    for (let next = index + 1; next < all.length; next++)
+      if (CLOSE.test(source.slice(all[next].start, all[next].stop))) {
+        close = next;
+        break;
+      }
+    if (close < 0) break;
+    const body = source.slice(
+      index + 1 < all.length ? all[index + 1].start : line.stop,
+      all[close].start,
+    );
+    const card = cardOf(body);
+    if (!card) continue;
+    if (line.start > plain)
+      segments.push({ kind: "text", text: source.slice(plain, line.start) });
+    segments.push({ kind: "card", card });
+    cards.push(card);
+    plain = close + 1 < all.length ? all[close + 1].start : source.length;
+    index = close;
+  }
+  if (plain < source.length)
+    segments.push({ kind: "text", text: source.slice(plain) });
+  return { segments, cards };
+}
+
+/** Is `text` the numbered fallback list of `card` — one line per action, in the card's own
+ * order, each beginning with that action's label? Anything else a reply wrote after the
+ * card is prose, and prose is never dropped. */
+export function isFallbackList(card, text) {
+  const actions = card?.actions ?? [];
+  if (!actions.length) return false;
+  const lines = String(text ?? "")
+    .trim()
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length !== actions.length) return false;
+  return lines.every((line, index) => {
+    const numbered = line.match(/^\d+[.)]\s+(.*)$/);
+    if (!numbered) return false;
+    return numbered[1].toLowerCase().startsWith(actions[index].label.toLowerCase());
+  });
+}
+
+/** The reply as this client DRAWS it: prose, the card, and the numbered fallback list only
+ * where it is still needed.
+ *
+ * The list exists for a client that cannot draw the card, and it stays in the message text
+ * for that client either way. Here the card is drawn, so a list whose every action is
+ * already a button is dropped — otherwise a settled card still reads "1. Approve in
+ * dashboard…", an invitation to press something that is no longer there. A card holding
+ * more actions than buttons keeps its list: that is where the rest appear. */
+export function drawnSegments(parsed) {
+  const segments = parsed?.segments ?? [];
+  const hidden = new Set();
+  segments.forEach((segment, index) => {
+    if (segment.kind !== "card" || segment.card.more.length) return;
+    const next = segments[index + 1];
+    if (next?.kind === "text" && isFallbackList(segment.card, next.text))
+      hidden.add(index + 1);
+  });
+  return segments.filter((_, index) => !hidden.has(index));
+}
+
+/** The one line an action press sends to its session. It reads as ordinary
+ * text on a client without the plugin, so the fallback list still makes sense. */
+export function cardActionLine(card, action) {
+  return `card-action ${card.id} ${action.id}: ${oneLine(action.label)} (card: ${oneLine(card.title)})`;
+}
 
 /** One `causeway-acp` process: JSON-RPC over its stdin and stdout. */
 export class Bridge {
@@ -204,6 +486,11 @@ export class Runtime {
     this.storage = storage;
     /** agent key → { project, bridge: Promise<Bridge>, sessions, launches } */
     this.agents = new Map();
+    /** card id → how to send one of its actions back. */
+    this.cards = new Map();
+    /** The host's `notices` service, when it has one. */
+    this.notices = undefined;
+    this.noticing = false;
   }
 
   cursorKey(agent, conversation) {
@@ -328,7 +615,7 @@ export class Runtime {
             tools: false,
             conversation,
           });
-          text = `${system}\n\n${text}`;
+          text = `${system}\n\n${CARD_CONVENTION}\n\n${text}`;
         }
         if (!delivery.current()) {
           prompt.restore();
@@ -338,7 +625,10 @@ export class Runtime {
         session.prompted = true;
         const reply = await bridge.prompt(sessionId, text);
         this.saveCursor(agent, conversation, prompt.cursor);
+        const card = parseCards(reply).cards[0];
+        if (card) this.hold(bridge, session, agent, conversation, cfg.scope, reply);
         if (reply.trim()) await this.post(delivery, conversation, cfg.scope, reply.trim());
+        if (card) void this.announce(card).catch(() => undefined);
         return { ok: true };
       });
       session.tail = turn.catch(() => undefined);
@@ -355,6 +645,126 @@ export class Runtime {
     delivery.workingUntil(done);
   }
 
+  /** One approval request: its live state, or — with `withdraw` — the asking
+   * session taking it back (the card's Deny). Both go through `causeway-acp`,
+   * because the plugin has no HTTP access and no operator scope: it can read one
+   * request's state and refuse it, and it can never approve anything.
+   *
+   * The request belongs to the daemon, not to one agent, so any running bridge
+   * answers for it; the card's own bridge is preferred because it is the one
+   * known to be alive. */
+  async approval(card, withdraw) {
+    const bridge = await this.liveBridge(card);
+    if (!bridge)
+      return {
+        ok: false,
+        reason:
+          "Causeway is not running for this agent right now, so the request's state cannot be read.",
+      };
+    try {
+      return await bridge.request("_causeway/operator-request", {
+        id: card.request,
+        ...(withdraw ? { action: "withdraw" } : {}),
+      });
+    } catch (error) {
+      return { ok: false, reason: message(error) };
+    }
+  }
+
+  /** The `causeway-acp` to ask about `card`: the one that drew it when that is
+   * still alive, else any running one. */
+  async liveBridge(card) {
+    const held = this.cards.get(card?.id);
+    if (held?.bridge && !held.bridge.closed) return held.bridge;
+    for (const entry of this.agents.values()) {
+      if (!entry.bridge) continue;
+      const bridge = await entry.bridge.catch(() => undefined);
+      if (bridge && !bridge.closed) return bridge;
+    }
+    return undefined;
+  }
+
+  /** The dashboard origin this agent was configured with, or "" to use the
+   * daemon's own answer. */
+  dashboardFor(card) {
+    return config(this.cards.get(card?.id)?.agent?.config).dashboard;
+  }
+
+  /** Remembers how to send this reply's cards back. Keyed by the card's own
+   * id, so the message that carries it finds the same entry without the host
+   * telling us anything about the message. */
+  hold(bridge, session, agent, conversation, scope, reply) {
+    for (const card of parseCards(reply).cards) {
+      this.cards.delete(card.id);
+      this.cards.set(card.id, {
+        bridge,
+        session,
+        agent,
+        conversation,
+        scope,
+        busy: new Set(),
+      });
+      if (this.cards.size > 64) this.cards.delete(this.cards.keys().next().value);
+    }
+  }
+
+  /** Sends one card action to the session as a turn, in order with whatever
+   * it is already doing, and posts the answer where the card was. */
+  async press(cardId, actionId, card) {
+    const held = this.cards.get(cardId);
+    if (!held)
+      return {
+        ok: false,
+        reason:
+          "This card is no longer connected to its Causeway session. Reply in the thread with the action's number instead; approvals happen in Causeway.",
+      };
+    const action = card?.actions?.find((candidate) => candidate.id === actionId);
+    if (!action) return { ok: false, reason: "That action is not on this card." };
+    if (held.busy.has(actionId)) return { ok: true };
+    held.busy.add(actionId);
+    const text = cardActionLine(card, action);
+    const turn = held.session.tail.then(async () => {
+      const sessionId = await held.session.id;
+      const reply = await held.bridge.prompt(sessionId, text);
+      this.hold(held.bridge, held.session, held.agent, held.conversation, held.scope, reply);
+      if (reply.trim())
+        await this.kit.reply(held.agent, held.conversation, reply.trim());
+      return { ok: true };
+    });
+    held.session.tail = turn.catch(() => undefined);
+    try {
+      return await turn;
+    } catch (error) {
+      return { ok: false, reason: message(error) };
+    } finally {
+      held.busy.delete(actionId);
+    }
+  }
+
+  /** One notice for a card that arrived while the window is elsewhere. The
+   * list in the message stays the complete path: a notice holds three actions
+   * at most, and reading it is optional. */
+  async announce(card) {
+    if (!card.buttons.length || !this.notices?.show || this.noticing) return;
+    if (globalThis.document?.visibilityState === "visible") return;
+    this.noticing = true;
+    try {
+      const picked = await this.notices.show({
+        title: card.title,
+        ...(card.more.length
+          ? { description: "The full list is in the message." }
+          : {}),
+        actions: card.buttons.map((action) => ({
+          id: action.id,
+          label: action.label,
+        })),
+      });
+      if (picked) await this.press(card.id, picked, card);
+    } finally {
+      this.noticing = false;
+    }
+  }
+
   async retire(key) {
     const entry = this.agents.get(key);
     this.agents.delete(key);
@@ -363,6 +773,7 @@ export class Runtime {
   }
 
   dispose() {
+    this.cards.clear();
     for (const key of [...this.agents.keys()]) void this.retire(key);
   }
 }
@@ -394,6 +805,503 @@ export function projectLister(host) {
       failedAt = Date.now();
     });
     return listing.catch(() => []);
+  };
+}
+
+/** The message renderer: the reply's prose, its card, then the numbered list
+ * the reply wrote itself. Only the fields named here are ever rendered, and
+ * every one of them is a text node or a host control: no HTML, no eval. */
+export function cardMessage(React, runtime, ui, Markdown) {
+  const h = React.createElement;
+  const TONE = {
+    info: "var(--text-subtle)",
+    good: "var(--text-success)",
+    warn: "var(--text-warning)",
+    bad: "var(--text-danger)",
+  };
+  const MARK = { info: "", good: "\u2713", warn: "!", bad: "!" };
+  const STATE = {
+    good: TONE.good,
+    warn: TONE.warn,
+    bad: TONE.bad,
+    muted: "var(--text-metadata)",
+  };
+
+  const prose = (text, key) => {
+    const body = String(text ?? "").trim();
+    if (!body) return null;
+    return Markdown
+      ? h(Markdown, { key, content: body })
+      : h("p", { key, style: { margin: 0, whiteSpace: "pre-wrap" } }, body);
+  };
+
+  const clock = (iso) => {
+    const at = Date.parse(String(iso ?? ""));
+    if (!at) return "";
+    try {
+      // h23, as the comp writes it: "· 10:13" either side of noon.
+      return new Date(at).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      });
+    } catch {
+      return "";
+    }
+  };
+
+  /** How long is left, in the same words the daemon writes, so a card does not
+   * keep saying "in 10 min" for ten minutes. */
+  const expiry = (iso) => {
+    const at = Date.parse(String(iso ?? ""));
+    if (!at) return "";
+    const minutes = Math.round((at - Date.now()) / 60000);
+    if (minutes >= 1) return `in ${minutes} min`;
+    return minutes === 0 ? "in under a minute" : "just now";
+  };
+
+  const ROW = (row, index, value) =>
+    h(
+      "div",
+      {
+        key: `row-${index}`,
+        style: {
+          display: "grid",
+          gridTemplateColumns: "max-content 1fr",
+          gap: "var(--space-2)",
+          alignItems: "baseline",
+        },
+      },
+      h("span", { key: "label", style: { color: "var(--text-subtle)" } }, row.label),
+      h(
+        "span",
+        { key: "value", style: { color: STATE[row.state] ?? "var(--text-standard)" } },
+        value ?? row.value,
+      ),
+    );
+
+  const BUTTON = {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "var(--space-1)",
+    padding: "0.375rem 1rem",
+    borderRadius: "var(--radius-capsule)",
+    fontSize: "0.875rem",
+    fontWeight: 600,
+    lineHeight: 1.4,
+    textDecoration: "none",
+  };
+  const PROMINENT = {
+    ...BUTTON,
+    background: "var(--affordance-prominent)",
+    color: "var(--text-on-prominent)",
+    border: "1px solid var(--affordance-prominent)",
+  };
+  const QUIET = {
+    ...BUTTON,
+    background: "var(--bg-panel)",
+    color: "var(--text-standard)",
+    border: "1px solid var(--border-control)",
+  };
+  const PILL_TONE = {
+    warn: { background: "var(--affordance-warning)", color: "var(--text-warning)" },
+    good: { background: "var(--affordance-success)", color: "var(--text-success)" },
+    // A settled state is history, not a warning: the app's own quiet tint, with ink that
+    // stays readable in both modes.
+    plain: { background: "var(--affordance-subtle)", color: "var(--text-subtle)" },
+  };
+
+  /** The pill an approval request's state reads as. `undefined` while the state
+   * is still unknown — a card that has not been read says nothing rather than
+   * claiming it is still waiting. */
+  function pillOf(live) {
+    const request = live?.request;
+    if (!request) {
+      // 404 is the daemon having forgotten the request (an hour past its expiry).
+      // Anything else — an older causeway-acp that does not know the method, a refusal —
+      // is said as the failure it is, never as "this is gone".
+      return live && live.http === 404
+        ? { text: "No longer on record", tone: "plain" }
+        : undefined;
+    }
+    const when = clock(request.decidedAt);
+    const at = when ? ` \u00b7 ${when}` : "";
+    switch (request.status) {
+      case "pending":
+        return { text: "Waiting for you", tone: "warn" };
+      case "approved":
+        return { text: `Approved in the dashboard${at}`, tone: "good" };
+      case "denied":
+        return {
+          text:
+            request.decidedBy === "buzz"
+              ? `Denied from Buzz${at}`
+              : `Denied in the dashboard${at}`,
+          tone: "plain",
+        };
+      case "expired":
+        return { text: `Expired${at}`, tone: "plain" };
+      default:
+        return { text: String(request.status ?? ""), tone: "plain" };
+    }
+  }
+
+  const SETTLED_NOTE = {
+    expired: "Nothing was allowed. Ask again if it is still needed.",
+    denied: "Nothing ran.",
+  };
+
+  /** A Causeway approval request: the card names what is asked, by which
+   * session, and when it expires; Approve opens THAT request in the dashboard
+   * where the passkey is, Deny withdraws it right here. It follows the decision
+   * — approved, denied or expired — and greys out once settled. The card never
+   * approves anything: nothing in Buzz can. */
+  function Approval({ card }) {
+    const [live, setLive] = React.useState(undefined);
+    const [busy, setBusy] = React.useState(false);
+    const [note, setNote] = React.useState("");
+
+    React.useEffect(() => {
+      let mounted = true;
+      let timer;
+      const tick = async () => {
+        const answer = await runtime.approval(card).catch(() => undefined);
+        if (!mounted) return;
+        setLive(answer);
+        // A settled request cannot change again: stop asking the daemon.
+        if (answer?.request && answer.request.status !== "pending")
+          clearInterval(timer);
+      };
+      timer = setInterval(tick, APPROVAL_POLL_MS);
+      void tick();
+      return () => {
+        mounted = false;
+        clearInterval(timer);
+      };
+    }, [card.id]);
+
+    const request = live?.request;
+    const status = request?.status ?? "";
+    const settled = !!status && status !== "pending";
+    const pill = pillOf(live);
+    // A state that could not be read at all is not a state: the card keeps the words the
+    // daemon wrote and says why it cannot follow the decision.
+    const unreadable =
+      live && !live.ok && live.http !== 404
+        ? live.error || live.reason || "Causeway did not say why."
+        : "";
+    const more = card.more.length
+      ? ` ${card.more.length} more in the list below.`
+      : "";
+
+    const deny = () => {
+      if (busy || settled) return;
+      setBusy(true);
+      setNote("");
+      Promise.resolve()
+        .then(() => runtime.approval(card, true))
+        .then(
+          (answer) => {
+            setBusy(false);
+            setLive(answer);
+            if (!answer?.ok)
+              setNote(answer?.error ?? answer?.reason ?? "The deny did not reach Causeway.");
+          },
+          (error) => {
+            setBusy(false);
+            setNote(message(error));
+          },
+        );
+    };
+
+    const approve = card.buttons.find((action) => action.do === "open");
+    // The agent's own setting comes first (an operator who set it means it), then the
+    // address the daemon reported for itself.
+    const link = approve
+      ? approvalLink(card, approve, [runtime.dashboardFor(card), request?.dashboard])
+      : "";
+
+    const actionRow = [];
+    if (approve) {
+      if (link)
+        actionRow.push(
+          h(
+            "a",
+            {
+              key: "approve",
+              href: link,
+              target: "_blank",
+              rel: "noreferrer noopener",
+              style: PROMINENT,
+              "data-testid": "causeway-approval-open",
+            },
+            approve.label,
+            h("span", { key: "out", "aria-hidden": "true", style: { opacity: 0.8 } }, "\u2197"),
+          ),
+        );
+    }
+    if (card.buttons.some((action) => action.do === "withdraw"))
+      actionRow.push(
+        h(
+          "button",
+          {
+            key: "deny",
+            type: "button",
+            disabled: busy || settled || undefined,
+            onClick: deny,
+            style: { ...QUIET, opacity: busy || settled ? 0.6 : undefined },
+            "data-testid": "causeway-approval-deny",
+          },
+          busy ? "Denying\u2026" : "Deny",
+        ),
+      );
+
+    const children = [
+      h(
+        "div",
+        {
+          key: "eyebrow",
+          style: { color: "var(--text-metadata)", fontSize: "0.75rem", fontWeight: 600 },
+        },
+        "Causeway \u00b7 Approval",
+      ),
+      h(
+        "div",
+        {
+          key: "title",
+          style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap", alignItems: "baseline" },
+        },
+        h("h3", { key: "t", style: { margin: 0 } }, card.title),
+        pill
+          ? h(
+              "span",
+              {
+                key: "pill",
+                "data-testid": "causeway-approval-state",
+                style: {
+                  ...PILL_TONE[pill.tone],
+                  borderRadius: "var(--radius-chip)",
+                  padding: "0.0625rem 0.4375rem",
+                  fontSize: "0.75rem",
+                  fontWeight: 500,
+                },
+              },
+              pill.text,
+            )
+          : null,
+      ),
+      // A settled request has no deadline left: its Expires row would read "in 40 min"
+      // on a card that is already history.
+      ...card.rows
+        .filter((row) => !(settled && row.label === "Expires"))
+        .map((row, index) =>
+          ROW(row, index, row.label === "Expires" ? expiry(request?.expires) || row.value : undefined),
+        ),
+    ];
+    if (!settled && actionRow.length)
+      children.push(
+        h(
+          "div",
+          {
+            key: "actions",
+            style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap", alignItems: "center" },
+          },
+          ...actionRow,
+        ),
+      );
+    if (!settled && approve && !link)
+      children.push(
+        h(
+          "p",
+          {
+            key: "refused",
+            "data-testid": "causeway-approval-link-refused",
+            style: { margin: 0, color: "var(--text-metadata)", fontSize: "0.8125rem" },
+          },
+          `This card's dashboard link is not this Causeway's dashboard, so it is not opened here.${more}`,
+        ),
+      );
+    if (!settled && !approve && card.buttons.length)
+      children.push(
+        h(
+          "p",
+          { key: "ask", style: { margin: 0, color: "var(--text-metadata)", fontSize: "0.8125rem" } },
+          `Only Deny is available here.${more}`,
+        ),
+      );
+    if (settled && SETTLED_NOTE[status])
+      children.push(
+        h(
+          "p",
+          { key: "settled", style: { margin: 0, color: "var(--text-metadata)", fontSize: "0.8125rem" } },
+          request?.status === "denied" && request.decidedBy === "buzz"
+            ? "Withdrawn here in Buzz. Nothing ran."
+            : SETTLED_NOTE[status],
+        ),
+      );
+    if (unreadable)
+      children.push(
+        h(
+          "p",
+          {
+            key: "unreadable",
+            role: "status",
+            "data-testid": "causeway-approval-unreadable",
+            style: { margin: 0, color: "var(--text-metadata)", fontSize: "0.8125rem" },
+          },
+          `This card cannot follow the decision: ${unreadable}`,
+        ),
+      );
+    if (note)
+      children.push(
+        h(
+          "p",
+          { key: "note", role: "status", style: { margin: 0, color: "var(--text-metadata)", fontSize: "0.8125rem" } },
+          note,
+        ),
+      );
+
+    return h(
+      "div",
+      {
+        className: "ui-card",
+        "data-causeway-approval": card.request,
+        style: {
+          display: "grid",
+          gap: "var(--space-2)",
+          padding: "var(--space-panel-inset)",
+          maxWidth: "36rem",
+          opacity: settled ? 0.62 : undefined,
+        },
+      },
+      children,
+    );
+  }
+
+  function Card({ card }) {
+    const [pressed, setPressed] = React.useState("");
+    const [note, setNote] = React.useState("");
+    if (card.request) return h(Approval, { card });
+    const press = (action) => {
+      if (pressed) return;
+      setPressed(action.id);
+      setNote("");
+      const settle = (result) => {
+        setPressed("");
+        if (!result?.ok)
+          setNote(result?.reason ?? "The action did not reach the session.");
+      };
+      Promise.resolve()
+        .then(() => runtime.press(card.id, action.id, card))
+        .then(settle, (error) => settle({ ok: false, reason: message(error) }));
+    };
+    const children = [
+      h(
+        "div",
+        {
+          key: "head",
+          style: { display: "flex", gap: "var(--space-2)", alignItems: "baseline" },
+        },
+        h(
+          "span",
+          {
+            key: "mark",
+            "aria-hidden": "true",
+            style: { color: TONE[card.tone] ?? TONE.info },
+          },
+          MARK[card.tone] ?? "",
+        ),
+        h("h3", { key: "title", style: { margin: 0 } }, card.title),
+      ),
+      ...card.rows.map((row, index) => ROW(row, index)),
+    ];
+    if (card.buttons.length) {
+      children.push(
+        h(
+          "div",
+          {
+            key: "actions",
+            style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap" },
+          },
+          card.buttons.map((action) =>
+            ui?.Button
+              ? h(
+                  ui.Button,
+                  {
+                    key: action.id,
+                    variant: "subtle",
+                    size: "sm",
+                    disabled: !!pressed,
+                    loading: pressed === action.id,
+                    onClick: () => press(action),
+                  },
+                  action.label,
+                )
+              : h(
+                  "button",
+                  {
+                    key: action.id,
+                    type: "button",
+                    disabled: !!pressed || undefined,
+                    onClick: () => press(action),
+                  },
+                  action.label,
+                ),
+          ),
+        ),
+        h(
+          "p",
+          {
+            key: "ask",
+            style: { margin: 0, color: "var(--text-metadata)", fontSize: "0.8125rem" },
+          },
+          card.more.length
+            ? `Asks your Causeway session. ${card.more.length} more in the list below \u2014 approvals happen in Causeway.`
+            : "Asks your Causeway session \u2014 approvals happen in Causeway.",
+        ),
+      );
+    }
+    if (note)
+      children.push(
+        h(
+          "p",
+          {
+            key: "note",
+            role: "status",
+            style: { margin: 0, color: "var(--text-metadata)", fontSize: "0.8125rem" },
+          },
+          note,
+        ),
+      );
+    return h(
+      "div",
+      {
+        className: "ui-card",
+        style: {
+          display: "grid",
+          gap: "var(--space-2)",
+          padding: "var(--space-panel-inset)",
+          maxWidth: "36rem",
+        },
+      },
+      children,
+    );
+  }
+
+  return function CausewayCard({ message }) {
+    const content = String(message?.content ?? "");
+    const drawn = React.useMemo(() => drawnSegments(parseCards(content)), [content]);
+    if (!drawn.some((segment) => segment.kind === "card"))
+      return h("p", { style: { margin: 0, whiteSpace: "pre-wrap" } }, content);
+    return h(
+      "div",
+      { style: { display: "grid", gap: "var(--space-2)" } },
+      drawn.map((segment, index) =>
+        segment.kind === "card"
+          ? h(Card, { key: `card-${index}`, card: segment.card })
+          : prose(segment.text, `text-${index}`),
+      ),
+    );
   };
 }
 
@@ -507,7 +1415,9 @@ function views(React, ui, projects) {
     const [saving, setSaving] = React.useState(false);
     const [error, setError] = React.useState("");
     const changed = JSON.stringify(draft) !== JSON.stringify(saved);
-    const valid = validWorkspace(draft.workspace);
+    const valid =
+      validWorkspace(draft.workspace) &&
+      (!draft.dashboard || validDashboard(draft.dashboard));
     const submit = async (event) => {
       event.preventDefault();
       setSaving(true);
@@ -541,6 +1451,16 @@ function views(React, ui, projects) {
           (scope) => setDraft({ ...draft, scope }),
         ),
       ),
+      field(
+        "Dashboard address",
+        "Where Causeway's dashboard is served. An approval card's Approve button opens exactly this address, and nothing else. Leave it empty to use the address Causeway reports.",
+        input(
+          draft.dashboard ?? "",
+          (dashboard) => setDraft({ ...draft, dashboard }),
+          false,
+          "http://127.0.0.1:18089",
+        ),
+      ),
       instructionsField(draft.instructions, (instructions) =>
         setDraft({ ...draft, instructions })),
       ui?.Button
@@ -558,11 +1478,19 @@ export function apply(ctx) {
   if (!host.spawn || !host.resolveDirectory) return;
   const runtime = new Runtime(host, agents.harness, globalThis.localStorage);
   ctx.effect(() => () => runtime.dispose());
-  const { Create, Settings } = views(
-    ctx.react,
-    ctx.reflect?.get?.("ui"),
-    projectLister(host),
-  );
+  const ui = ctx.reflect?.get?.("ui");
+  runtime.notices = ctx.reflect?.get?.("notices");
+  const { Create, Settings } = views(ctx.react, ui, projectLister(host));
+  // Read rather than injected: a host without `conversation` must still get
+  // agents, and one with it gets the cards.
+  const conversation = ctx.conversation ?? ctx.reflect?.get?.("conversation");
+  if (conversation?.registerMessage)
+    conversation.registerMessage({
+      id: "causeway-card",
+      title: "Causeway card",
+      matches: (message) => parseCards(message?.content).cards.length > 0,
+      component: cardMessage(ctx.react, runtime, ui, conversation.ui?.Markdown),
+    });
   agents.register({
     id: TYPE_ID,
     title: "Causeway",
