@@ -14,6 +14,8 @@
 // is JSON, followed by the plain numbered list that stands in for it on any
 // client without this plugin. A card button asks the session a question and
 // nothing more: Causeway approvals are passkey-granted in its own dashboard.
+// A card of numbered questions draws one row of choices per question, and its
+// Send hands the session the short answer a typed reply would have carried.
 
 export const inject = ["agents", "host", "react"];
 
@@ -21,6 +23,10 @@ const TYPE_ID = "causeway";
 const PROCESS_ID = "causeway";
 const HOST_NAME = "buzz1";
 const STORE = "causeway.agents";
+/** Where a choices card's answers are kept, so the card stays settled across a
+ * re-render or an app restart. */
+const CHOICES = "causeway.choices";
+const CHOICE_CAP = 64;
 /** A turn's run returns once Causeway has it; this bounds the whole turn. */
 const TURN_MS = 30 * 60_000;
 const REQUEST_MS = 60_000;
@@ -92,6 +98,10 @@ export const CARD_LIMITS = Object.freeze({
   value: 240,
   actions: 6,
   actionLabel: 32,
+  /** A choices card: one row per numbered question, a lettered option per row. */
+  questions: 6,
+  options: 8,
+  optionLabel: 32,
   /** A button's link: a full deep link, and never longer than this. */
   link: 400,
   /** Buttons drawn under the card; the rest stay in the reply's list. */
@@ -101,6 +111,8 @@ export const CARD_LIMITS = Object.freeze({
 const TONES = ["info", "good", "warn", "bad"];
 const STATES = ["", "good", "warn", "bad", "muted"];
 const ACTION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,31}$/;
+/** A question's option key: one lowercase letter, as a typed answer uses it. */
+const OPTION_KEY = /^[a-z]$/;
 const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 const OPEN = /^[ \t]*```+[ \t]*causeway-card[ \t]*$/i;
 const CLOSE = /^[ \t]*```+[ \t]*$/;
@@ -139,6 +151,13 @@ export const CARD_CONVENTION = [
   "then the same actions as a numbered list, for clients that cannot draw it.",
   "title is required; tone (info, good, warn or bad), rows and their value and state are",
   "optional; give at most 3 actions, with ids of letters, digits, dot, colon, underscore or dash.",
+  "When the operator must answer numbered questions ('1. When: a) Deploy now b) After the e2e run'",
+  "and 'Reply like \"1b 2c\"'), make that a choices card: the same block with",
+  '{"title": "Ship it?", "questions": [{"id": "when", "label": "When", "options": [{"key": "a", "label": "Deploy now"}, {"key": "b", "label": "After the e2e run"}]}, {"id": "note", "label": "Release note in", "multi": true, "options": [{"key": "a", "label": "#launch"}, {"key": "b", "label": "#support"}]}]}',
+  'instead of actions, then the same questions as the numbered list ending \'Reply like "1b 2a"\'',
+  "with each option written 'a) Deploy now'. Keys are single lowercase letters, 'multi': true",
+  "only where several picks are allowed, at most 6 questions of 8 options, and a choices card",
+  "has no actions.",
   "When a tool's answer carries a `card` field, end the reply with that block VERBATIM and its",
   "numbered list: it is already written for you, and only that block's buttons work.",
   "A card button only sends the operator's choice back to you as a message, EXCEPT on an approval",
@@ -245,6 +264,52 @@ export function cardOf(body) {
     }
     actions.push(Object.freeze(kept));
   }
+  const questions = [];
+  const rawQuestions = blank(value.questions) ? [] : value.questions;
+  if (
+    !Array.isArray(rawQuestions) ||
+    rawQuestions.length > CARD_LIMITS.questions
+  )
+    return undefined;
+  for (const question of rawQuestions) {
+    if (!question || typeof question !== "object" || Array.isArray(question))
+      return undefined;
+    if (typeof question.id !== "string" || !ACTION_ID.test(question.id))
+      return undefined;
+    if (questions.some((seen) => seen.id === question.id)) return undefined;
+    const label = display(question.label, CARD_LIMITS.label);
+    if (!label) return undefined;
+    if (!blank(question.multi) && typeof question.multi !== "boolean")
+      return undefined;
+    const rawOptions = blank(question.options) ? [] : question.options;
+    if (
+      !Array.isArray(rawOptions) ||
+      !rawOptions.length ||
+      rawOptions.length > CARD_LIMITS.options
+    )
+      return undefined;
+    const options = [];
+    for (const option of rawOptions) {
+      if (!option || typeof option !== "object" || Array.isArray(option))
+        return undefined;
+      if (typeof option.key !== "string" || !OPTION_KEY.test(option.key))
+        return undefined;
+      if (options.some((seen) => seen.key === option.key)) return undefined;
+      const text = display(option.label, CARD_LIMITS.optionLabel);
+      if (!text) return undefined;
+      options.push(Object.freeze({ key: option.key, label: text }));
+    }
+    questions.push(
+      Object.freeze({
+        id: question.id,
+        label,
+        multi: question.multi === true,
+        options: Object.freeze(options),
+      }),
+    );
+  }
+  // Questions and buttons are two ways to answer a card, never one card's both.
+  if (questions.length && (actions.length || request)) return undefined;
   return Object.freeze({
     id: cardIdFor(source),
     title,
@@ -254,6 +319,7 @@ export function cardOf(body) {
     actions: Object.freeze(actions),
     buttons: Object.freeze(actions.slice(0, CARD_LIMITS.buttons)),
     more: Object.freeze(actions.slice(CARD_LIMITS.buttons)),
+    questions: Object.freeze(questions),
   });
 }
 
@@ -302,8 +368,10 @@ export function parseCards(text) {
 
 /** Is `text` the numbered fallback list of `card` — one line per action, in the card's own
  * order, each beginning with that action's label? Anything else a reply wrote after the
- * card is prose, and prose is never dropped. */
+ * card is prose, and prose is never dropped. A choices card's list is one line per
+ * question, each naming that question's options, and may end with its "Reply like …" line. */
 export function isFallbackList(card, text) {
+  if (card?.questions?.length) return isChoiceList(card, text);
   const actions = card?.actions ?? [];
   if (!actions.length) return false;
   const lines = String(text ?? "")
@@ -317,6 +385,84 @@ export function isFallbackList(card, text) {
     if (!numbered) return false;
     return numbered[1].toLowerCase().startsWith(actions[index].label.toLowerCase());
   });
+}
+
+/** The choices fallback list: one numbered line per question, in order, naming its label
+ * and then each option as "a) label"; an optional last line says how to reply. */
+function isChoiceList(card, text) {
+  const lines = String(text ?? "")
+    .trim()
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const asked = /^reply like\b/i.test(lines.at(-1) ?? "") ? lines.slice(0, -1) : lines;
+  if (asked.length !== card.questions.length) return false;
+  return card.questions.every((question, index) => {
+    const numbered = asked[index].match(/^\d+[.)]\s+(.*)$/);
+    if (!numbered) return false;
+    const rest = numbered[1].toLowerCase();
+    if (!rest.startsWith(question.label.toLowerCase())) return false;
+    let at = question.label.length;
+    return question.options.every((option) => {
+      const wanted = `${option.key}) ${option.label}`.toLowerCase();
+      const found = rest.indexOf(wanted, at);
+      if (found < 0) return false;
+      at = found + wanted.length;
+      return true;
+    });
+  });
+}
+
+/** The picks a card can actually use: only its own questions, only their own keys, in
+ * option order, and one per question unless it says several are allowed. */
+export function prunePicks(card, picks) {
+  const kept = {};
+  for (const question of card?.questions ?? []) {
+    const given = Array.isArray(picks?.[question.id]) ? picks[question.id] : [];
+    const keys = question.options
+      .filter((option) => given.includes(option.key))
+      .map((option) => option.key);
+    const usable = question.multi ? keys : keys.slice(0, 1);
+    if (usable.length) kept[question.id] = usable;
+  }
+  return kept;
+}
+
+/** The operator's answer to a choices card, written exactly as a typed reply: each
+ * question in order, its chosen keys in option order ("1abd 2b"), space-separated, and
+ * "" while any question is still unanswered — which is when Send is disabled. */
+export function choiceAnswer(card, picks) {
+  const questions = card?.questions ?? [];
+  if (!questions.length) return "";
+  const kept = prunePicks(card, picks);
+  const parts = [];
+  for (let index = 0; index < questions.length; index++) {
+    const keys = kept[questions[index].id];
+    if (!keys) return "";
+    parts.push(`${index + 1}${keys.join("")}`);
+  }
+  return parts.join(" ");
+}
+
+/** The Send button for a card and its picks: enabled only once every question is
+ * answered, and wording the answer it will send ("Send “1abd 2b”"). */
+export function choiceSend(card, picks) {
+  const answer = choiceAnswer(card, picks);
+  return {
+    answer,
+    enabled: answer !== "",
+    label: answer ? `Send \u201c${answer}\u201d` : "Send",
+  };
+}
+
+/** The key a settled choice is remembered under: this message AND this card. The
+ * same numbered questions asked again in a later message (a retry after a failed
+ * deploy) are a new card, so they start unanswered. A host that gives no message
+ * id falls back to the card's own id, which is all an earlier build had. */
+export function choiceKey(message, card) {
+  const id = message?.id ?? message?.event?.id;
+  const own = String(card?.id ?? "");
+  return typeof id === "string" && id ? `${id}:${own}` : own;
 }
 
 /** The reply as this client DRAWS it: prose, the card, and the numbered fallback list only
@@ -496,6 +642,7 @@ export class Runtime {
   cursorKey(agent, conversation) {
     return `${STORE}:${agent.key}:${conversation.key}`;
   }
+
   cursor(agent, conversation) {
     return this.storage?.getItem(this.cursorKey(agent, conversation)) ?? undefined;
   }
@@ -504,6 +651,59 @@ export class Runtime {
       this.storage?.setItem(this.cursorKey(agent, conversation), cursor);
     } catch {
       // A full store only means the next turn shows the conversation again.
+    }
+  }
+
+  /* --- a choices card's answer, kept so a re-render or a restart finds it --- */
+
+  /** The stored records: card id → { at, picks }. Any unreadable value is empty. */
+  choiceStore() {
+    try {
+      const value = JSON.parse(this.storage?.getItem(CHOICES) ?? "null");
+      return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /** The answer already given on `card`, or undefined. Keyed by `key` — this message
+   * and this card, so the same questions in a later message are asked again. */
+  choiceSaved(card, key) {
+    const record = this.choiceStore()[key ?? card?.id];
+    if (!record || typeof record !== "object") return undefined;
+    const at = typeof record.at === "string" ? record.at : "";
+    if (!at || !Number.isFinite(Date.parse(at))) return undefined;
+    const picks = prunePicks(card, record.picks);
+    return choiceAnswer(card, picks) ? { at, picks } : undefined;
+  }
+
+  /** Remembers this card's answer. Re-inserted so the cap drops the oldest answer,
+   * and a full store only means the card asks again after a restart. */
+  saveChoice(card, picks, key) {
+    const at = new Date().toISOString();
+    const kept = prunePicks(card, picks);
+    const store = this.choiceStore();
+    const id = key ?? card.id;
+    delete store[id];
+    store[id] = { at, picks: kept };
+    const ids = Object.keys(store);
+    for (const id of ids.slice(0, Math.max(0, ids.length - CHOICE_CAP)))
+      delete store[id];
+    try {
+      this.storage?.setItem(CHOICES, JSON.stringify(store));
+    } catch {
+      // A full store only means the card asks again after a restart.
+    }
+    return { at, picks: kept };
+  }
+
+  forgetChoice(card, key) {
+    const store = this.choiceStore();
+    delete store[key ?? card?.id];
+    try {
+      this.storage?.setItem(CHOICES, JSON.stringify(store));
+    } catch {
+      // Nothing to undo in a store that never held it.
     }
   }
 
@@ -741,6 +941,50 @@ export class Runtime {
     }
   }
 
+  /** Hands a choices card's answer to its session as the operator's own turn, in
+   * order with whatever it is already doing — exactly the short line the fallback
+   * list asks for ("1abd 2b"), never a channel message. The card settles when the
+   * session has the answer, so a restart does not ask again; a hand-off that never
+   * arrived unsays it. */
+  async choose(cardId, card, picks, key) {
+    const held = this.cards.get(cardId);
+    if (!held)
+      return {
+        ok: false,
+        reason:
+          "This card is no longer connected to its Causeway session. Reply in the thread with your answer instead.",
+      };
+    const answer = choiceAnswer(card, picks);
+    if (!answer) return { ok: false, reason: "Answer every question first." };
+    const done = this.choiceSaved(card, key);
+    if (done) return { ok: true, saved: done };
+    if (held.busy.has(CHOICES)) return { ok: true };
+    held.busy.add(CHOICES);
+    const turn = held.session.tail.then(async () => {
+      const sessionId = await held.session.id;
+      const saved = this.saveChoice(card, picks, key);
+      let reply;
+      try {
+        reply = await held.bridge.prompt(sessionId, answer);
+      } catch (error) {
+        this.forgetChoice(card, key);
+        throw error;
+      }
+      this.hold(held.bridge, held.session, held.agent, held.conversation, held.scope, reply);
+      if (reply.trim())
+        await this.kit.reply(held.agent, held.conversation, reply.trim());
+      return { ok: true, saved };
+    });
+    held.session.tail = turn.catch(() => undefined);
+    try {
+      return await turn;
+    } catch (error) {
+      return { ok: false, reason: message(error) };
+    } finally {
+      held.busy.delete(CHOICES);
+    }
+  }
+
   /** One notice for a card that arrived while the window is elsewhere. The
    * list in the message stays the complete path: a notice holds three actions
    * at most, and reading it is optional. */
@@ -909,6 +1153,34 @@ export function cardMessage(React, runtime, ui, Markdown) {
     // A settled state is history, not a warning: the app's own quiet tint, with ink that
     // stays readable in both modes.
     plain: { background: "var(--affordance-subtle)", color: "var(--text-subtle)" },
+  };
+
+  /** One lettered choice in a question's row: a pill, filled while chosen. */
+  const OPTION = {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "0.375rem",
+    padding: "0.3125rem 0.75rem",
+    borderRadius: "var(--radius-capsule)",
+    border: "1px solid var(--border-control)",
+    background: "var(--bg-panel)",
+    color: "var(--text-standard)",
+    font: "inherit",
+    fontSize: "0.8125rem",
+    lineHeight: 1.4,
+    cursor: "pointer",
+  };
+  const OPTION_ON = {
+    ...OPTION,
+    border: "1px solid var(--affordance-prominent)",
+    background: "var(--affordance-prominent)",
+    color: "var(--text-on-prominent)",
+  };
+  const OPTION_KEY = { fontSize: "0.6875rem", color: "var(--text-metadata)" };
+  const OPTION_KEY_ON = {
+    ...OPTION_KEY,
+    color: "var(--text-on-prominent)",
+    opacity: 0.72,
   };
 
   /** The pill an approval request's state reads as. `undefined` while the state
@@ -1178,10 +1450,358 @@ export function cardMessage(React, runtime, ui, Markdown) {
     );
   }
 
-  function Card({ card }) {
+  /** A Causeway session's numbered questions: one row of lettered choices per
+   * question and one Send, which hands the session exactly the short answer a
+   * typed reply would ("1abd 2b"). Send waits until every question is answered,
+   * a question marked `multi` takes several picks, and once sent the card greys
+   * out and lists what was chosen. */
+  function Choices({ card, storeKey }) {
+    const start = React.useMemo(
+      () => runtime.choiceSaved(card, storeKey),
+      [card.id, storeKey],
+    );
+    const [saved, setSaved] = React.useState(() => start);
+    const [picks, setPicks] = React.useState(() => start?.picks ?? {});
+    const [busy, setBusy] = React.useState(false);
+    const [note, setNote] = React.useState("");
+    const settled = !!saved;
+    const sendable = choiceSend(card, picks);
+    const ready = sendable.enabled;
+    const open = card.questions.filter(
+      (question) => !(picks[question.id] ?? []).length,
+    ).length;
+    const settledAt = settled ? clock(saved.at) : "";
+    const pill = settled
+      ? {
+          text: `Answered by you${settledAt ? ` \u00b7 ${settledAt}` : ""}`,
+          tone: "plain",
+        }
+      : { text: "Waiting for you", tone: "warn" };
+
+    const toggle = (question, key) => {
+      if (settled || busy) return;
+      setPicks((current) => {
+        const chosen = current[question.id] ?? [];
+        const now = question.multi
+          ? chosen.includes(key)
+            ? chosen.filter((seen) => seen !== key)
+            : [...chosen, key]
+          : [key];
+        return {
+          ...current,
+          [question.id]: question.options
+            .filter((option) => now.includes(option.key))
+            .map((option) => option.key),
+        };
+      });
+    };
+
+    const clear = () => {
+      if (busy) return;
+      setNote("");
+      setPicks({});
+    };
+
+    const send = () => {
+      if (busy || settled || !ready) return;
+      setBusy(true);
+      setNote("");
+      // The click is the answer: settle it now, and unsay it only if it did not
+      // reach the session.
+      const now = new Date().toISOString();
+      setSaved({ at: now, picks });
+      Promise.resolve()
+        .then(() => runtime.choose(card.id, card, picks, storeKey))
+        .then(
+          (result) => {
+            setBusy(false);
+            if (result?.ok) return setSaved(result.saved ?? { at: now, picks });
+            setSaved(undefined);
+            setNote(result?.reason ?? "The answer did not reach the session.");
+          },
+          (error) => {
+            setBusy(false);
+            setSaved(undefined);
+            setNote(message(error));
+          },
+        );
+    };
+
+    const children = [
+      h(
+        "div",
+        {
+          key: "eyebrow",
+          style: {
+            color: "var(--text-metadata)",
+            fontSize: "0.75rem",
+            fontWeight: 600,
+            padding: "var(--space-4) var(--space-4) 0",
+          },
+        },
+        "Causeway \u00b7 Choices",
+      ),
+      h(
+        "div",
+        {
+          key: "title",
+          style: {
+            display: "flex",
+            gap: "var(--space-2)",
+            flexWrap: "wrap",
+            alignItems: "baseline",
+            padding: "0.25rem var(--space-4) 0",
+          },
+        },
+        h("h3", { key: "t", style: { margin: 0 } }, card.title),
+        h(
+          "span",
+          {
+            key: "pill",
+            "data-testid": "causeway-choice-state",
+            style: {
+              ...PILL_TONE[pill.tone],
+              borderRadius: "var(--radius-chip)",
+              padding: "0.0625rem 0.4375rem",
+              fontSize: "0.75rem",
+              fontWeight: 500,
+            },
+          },
+          pill.text,
+        ),
+      ),
+      ...card.rows.map((row, index) =>
+        h(
+          "div",
+          { key: `row-${index}`, style: { padding: "var(--space-2) var(--space-4) 0" } },
+          ROW(row, index),
+        ),
+      ),
+    ];
+
+    if (settled) {
+      children.push(
+        h(
+          "div",
+          {
+            key: "answers",
+            "data-testid": "causeway-choice-answers",
+            style: {
+              display: "grid",
+              gap: "0.1875rem",
+              padding: "var(--space-2) var(--space-4) var(--space-4)",
+              fontSize: "0.8125rem",
+              color: "var(--text-standard)",
+            },
+          },
+          card.questions.map((question, index) =>
+            h(
+              "div",
+              { key: question.id },
+              `${index + 1}. ${question.label}: `,
+              h(
+                "b",
+                { key: "picked", style: { fontWeight: 500 } },
+                question.options
+                  .filter((option) => (picks[question.id] ?? []).includes(option.key))
+                  .map((option) => option.label)
+                  .join(", "),
+              ),
+            ),
+          ),
+        ),
+      );
+    } else {
+      card.questions.forEach((question, index) => {
+        const chosen = picks[question.id] ?? [];
+        children.push(
+          h(
+            "div",
+            {
+              key: `q-${question.id}`,
+              style: { padding: "var(--space-3) var(--space-4) 0" },
+            },
+            h(
+              "div",
+              {
+                style: {
+                  fontSize: "0.8125rem",
+                  color: "var(--text-standard)",
+                  marginBottom: "0.375rem",
+                },
+              },
+              `${index + 1}. ${question.label}`,
+              question.multi
+                ? h(
+                    "small",
+                    {
+                      key: "any",
+                      style: { color: "var(--text-metadata)", marginLeft: "0.375rem" },
+                    },
+                    "\u00b7 pick any",
+                  )
+                : null,
+            ),
+            h(
+              "div",
+              {
+                role: "group",
+                "aria-label": `${index + 1}. ${question.label}`,
+                style: { display: "flex", gap: "0.375rem", flexWrap: "wrap" },
+              },
+              question.options.map((option) => {
+                const selected = chosen.includes(option.key);
+                return h(
+                  "button",
+                  {
+                    key: option.key,
+                    type: "button",
+                    "aria-pressed": selected,
+                    "data-testid": "causeway-choice-option",
+                    "data-question": question.id,
+                    "data-key": option.key,
+                    disabled: busy || undefined,
+                    onClick: () => toggle(question, option.key),
+                    style: selected ? OPTION_ON : OPTION,
+                  },
+                  h(
+                    "span",
+                    {
+                      key: "key",
+                      "aria-hidden": "true",
+                      style: selected ? OPTION_KEY_ON : OPTION_KEY,
+                    },
+                    option.key,
+                  ),
+                  option.label,
+                );
+              }),
+            ),
+          ),
+        );
+      });
+
+      const label = busy ? "Sending\u2026" : sendable.label;
+      const footer = [
+        ui?.Button
+          ? h(
+              ui.Button,
+              {
+                key: "send",
+                variant: "prominent",
+                size: "sm",
+                disabled: !ready || busy,
+                onClick: send,
+                "data-testid": "causeway-choice-send",
+              },
+              label,
+            )
+          : h(
+              "button",
+              {
+                key: "send",
+                type: "button",
+                disabled: !ready || busy || undefined,
+                onClick: send,
+                "data-testid": "causeway-choice-send",
+                style: {
+                  ...PROMINENT,
+                  font: "inherit",
+                  opacity: ready && !busy ? undefined : 0.4,
+                  cursor: ready && !busy ? "pointer" : "default",
+                },
+              },
+              label,
+            ),
+      ];
+      if (ready)
+        footer.push(
+          h(
+            "button",
+            {
+              key: "clear",
+              type: "button",
+              onClick: clear,
+              "data-testid": "causeway-choice-clear",
+              style: { ...QUIET, borderColor: "transparent", font: "inherit" },
+            },
+            "Clear",
+          ),
+        );
+      else
+        footer.push(
+          h(
+            "span",
+            {
+              key: "open",
+              style: {
+                marginLeft: "auto",
+                fontSize: "0.75rem",
+                color: "var(--text-metadata)",
+              },
+            },
+            `Answer ${open} to send`,
+          ),
+        );
+      children.push(
+        h(
+          "div",
+          {
+            key: "footer",
+            style: {
+              display: "flex",
+              gap: "var(--space-2)",
+              alignItems: "center",
+              flexWrap: "wrap",
+              padding: "var(--space-3) var(--space-4)",
+              borderTop: "1px solid var(--border)",
+              marginTop: "var(--space-3)",
+            },
+          },
+          ...footer,
+        ),
+      );
+    }
+
+    if (note)
+      children.push(
+        h(
+          "p",
+          {
+            key: "note",
+            role: "status",
+            style: {
+              margin: 0,
+              padding: "0 var(--space-4) var(--space-3)",
+              color: "var(--text-metadata)",
+              fontSize: "0.8125rem",
+            },
+          },
+          note,
+        ),
+      );
+
+    return h(
+      "div",
+      {
+        className: "ui-card",
+        "data-causeway-choices": card.id,
+        style: {
+          display: "grid",
+          maxWidth: "36rem",
+          overflow: "hidden",
+          opacity: settled ? 0.62 : undefined,
+        },
+      },
+      children,
+    );
+  }
+
+  function Card({ card, storeKey }) {
     const [pressed, setPressed] = React.useState("");
     const [note, setNote] = React.useState("");
     if (card.request) return h(Approval, { card });
+    if (card.questions?.length) return h(Choices, { card, storeKey });
     const press = (action) => {
       if (pressed) return;
       setPressed(action.id);
@@ -1298,7 +1918,11 @@ export function cardMessage(React, runtime, ui, Markdown) {
       { style: { display: "grid", gap: "var(--space-2)" } },
       drawn.map((segment, index) =>
         segment.kind === "card"
-          ? h(Card, { key: `card-${index}`, card: segment.card })
+          ? h(Card, {
+              key: `card-${index}`,
+              card: segment.card,
+              storeKey: choiceKey(message, segment.card),
+            })
           : prose(segment.text, `text-${index}`),
       ),
     );
