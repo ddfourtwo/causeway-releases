@@ -1071,19 +1071,45 @@ export function focusOf(channel) {
   const agent = channel?.agent ?? {};
   const folder = trimmed(channel?.project);
   const org = trimmed(agent.org);
+  // `focusArea` is a Drafted folder path: its last segment is the name, as the
+  // daemon writes it into an outcome channel's description.
   const focus =
-    trimmed(agent.focusArea) ||
+    trimmed(agent.focusArea).split("/").filter(Boolean).pop()?.trim() ||
     trimmed(agent.name) ||
     folder.split(/[\\/]/).filter(Boolean).pop() ||
     "";
   if (!focus) return undefined;
   return {
-    key: `focus:${org}/${focus}`,
+    // By name alone: a channel read from the relay carries no org, and both
+    // roads must reach one workspace.
+    key: `focus:${focus.toLowerCase()}`,
     name: focus,
     org,
     folder,
     agent: trimmed(agent.name) || focus,
   };
+}
+
+/** The focus area an outcome channel's description names. The daemon writes
+ * `Outcome <handle> · focus-area: <name>[ · <url>]` (`channelAbout` in
+ * crates/daemon/src/hand/outcome_channels.rs), so a channel an agent on another
+ * machine opened is filed from the relay alone. */
+export function outcomeFocusArea(description) {
+  const match = /^Outcome \S+ · focus-area: (.+?)(?: · |$)/.exec(
+    trimmed(description),
+  );
+  return match ? match[1].trim() || undefined : undefined;
+}
+
+/** Outcome channels this person can see on the relay, in the daemon's shape. */
+export function relayOutcomeChannels(list) {
+  const out = [];
+  for (const channel of Array.isArray(list) ? list : []) {
+    const focusArea = outcomeFocusArea(channel?.description);
+    const id = trimmed(channel?.id);
+    if (focusArea && id) out.push({ channel: id, agent: { focusArea } });
+  }
+  return out;
 }
 
 /** The open outcome channels grouped into one workspace's worth per focus area. */
@@ -1112,7 +1138,8 @@ export function focusGroups(channels) {
  * the channels it has filed so a tick is a read, not a write.
  */
 export class OutcomeFiler {
-  constructor(host, workspaces, agents, storage) {
+  constructor(host, workspaces, agents, storage, relay) {
+    this.relay = relay;
     this.host = host;
     this.workspaces = workspaces;
     this.agents = agents;
@@ -1195,10 +1222,29 @@ export class OutcomeFiler {
     return starting;
   }
 
+  /** This daemon's open outcome channels, plus every outcome channel the relay
+   * shows this person — those include channels agents on other machines opened,
+   * which this daemon never hears of. The daemon's entry wins on a duplicate. */
   async channels() {
-    const bridge = await this.bridge();
-    const { channels } = await bridge.request("_causeway/outcome-channels", {});
-    return Array.isArray(channels) ? channels : [];
+    let own = [];
+    try {
+      const bridge = await this.bridge();
+      const { channels } = await bridge.request("_causeway/outcome-channels", {});
+      if (Array.isArray(channels)) own = channels;
+    } catch {
+      // No daemon here: the relay's channels still get filed.
+    }
+    let listed = [];
+    try {
+      listed = this.relay?.snapshot?.()?.session?.channels?.list?.()?.channels ?? [];
+    } catch {
+      listed = [];
+    }
+    const seen = new Set(own.map((c) => trimmed(c?.channel)));
+    return [
+      ...own,
+      ...relayOutcomeChannels(listed).filter((c) => !seen.has(c.channel)),
+    ];
   }
 
   /** One pass: group the open channels, ensure each group's workspace, and file
@@ -2334,6 +2380,7 @@ export function apply(ctx) {
       workspaces,
       () => agents.snapshot?.()?.agents ?? [],
       globalThis.localStorage,
+      ctx.relay ?? ctx.reflect?.get?.("relay"),
     );
     ctx.effect(() => () => filer.dispose());
     filer.start();
