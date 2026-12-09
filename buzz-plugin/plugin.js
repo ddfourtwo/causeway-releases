@@ -40,6 +40,8 @@ const OUTCOME_MS = 60_000;
 /** Filed channel ids kept, so a tick does not file every channel it saw again. */
 const FILED = "causeway.outcomes";
 const FILED_CAP = 500;
+const FILED_STATUS = "causeway.outcomes.status";
+const DAEMON_READ_MS = 15_000;
 
 export const DEFAULT_CONFIG = Object.freeze({
   workspace: "",
@@ -1228,11 +1230,21 @@ export class OutcomeFiler {
   async channels() {
     let own = [];
     try {
-      const bridge = await this.bridge();
-      const { channels } = await bridge.request("_causeway/outcome-channels", {});
+      // Bounded: a bridge that never starts or never answers must not hold the
+      // tick, or `running` stays set and nothing is ever filed again.
+      const read = (async () => {
+        const bridge = await this.bridge();
+        return bridge.request("_causeway/outcome-channels", {});
+      })();
+      const { channels } = await Promise.race([
+        read,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("the daemon did not answer")), DAEMON_READ_MS),
+        ),
+      ]);
       if (Array.isArray(channels)) own = channels;
-    } catch {
-      // No daemon here: the relay's channels still get filed.
+    } catch (err) {
+      this.note({ daemon: String(err?.message ?? err) });
     }
     let listed = [];
     try {
@@ -1254,31 +1266,48 @@ export class OutcomeFiler {
     if (this.running || !this.workspaces?.ensure || !this.workspaces?.file)
       return;
     this.running = true;
+    this.status = { at: new Date().toISOString() };
     try {
       const channels = await this.channels();
-      for (const group of focusGroups(channels)) {
+      const groups = focusGroups(channels);
+      this.note({ channels: channels.length, groups: groups.map((g) => g.name) });
+      for (const group of groups) {
         const open = group.channels.filter((channel) => !this.filed.has(channel));
         if (!open.length) continue;
         let id;
         try {
           id = await this.workspaces.ensure(this.request(group));
-        } catch {
+        } catch (err) {
+          this.note({ ensure: `${group.name}: ${err?.message ?? err}` });
           continue;
         }
         for (const channel of open) {
           try {
             await this.workspaces.file(channel, id);
             this.filed.add(channel);
-          } catch {
+          } catch (err) {
             // Left for the next tick, after whatever was wrong is fixed.
+            this.note({ file: `${channel}: ${err?.message ?? err}` });
           }
         }
         this.remember();
       }
-    } catch {
-      // No daemon or no bridge: the next tick asks again.
+    } catch (err) {
+      this.note({ tick: String(err?.message ?? err) });
     } finally {
       this.running = false;
+    }
+  }
+
+  /** The last tick's findings, kept where a person (or Causeway support) can
+   * read them: every failure here is otherwise swallowed, and the first live
+   * run filed nothing with no way to tell why (2026-12-09). */
+  note(fields) {
+    this.status = { ...this.status, ...fields };
+    try {
+      this.storage?.setItem(FILED_STATUS, JSON.stringify(this.status));
+    } catch {
+      // Diagnostics only.
     }
   }
 
@@ -2384,6 +2413,15 @@ export function apply(ctx) {
     );
     ctx.effect(() => () => filer.dispose());
     filer.start();
+  } else {
+    try {
+      globalThis.localStorage?.setItem(
+        FILED_STATUS,
+        JSON.stringify({ at: new Date().toISOString(), tick: "this Buzz has no workspaces service" }),
+      );
+    } catch {
+      // Diagnostics only.
+    }
   }
   const { Create, Settings } = views(ctx.react, ui, projectLister(host));
   // Read rather than injected: a host without `conversation` must still get
