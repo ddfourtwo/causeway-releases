@@ -1107,6 +1107,8 @@ export function outcomeFocusArea(description) {
 export function relayOutcomeChannels(list) {
   const out = [];
   for (const channel of Array.isArray(list) ? list : []) {
+    // A closed outcome's channel is archived, and the relay still lists it.
+    if (channel?.archived) continue;
     const focusArea = outcomeFocusArea(channel?.description);
     const id = trimmed(channel?.id);
     if (focusArea && id) out.push({ channel: id, agent: { focusArea } });
