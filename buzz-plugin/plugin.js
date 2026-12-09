@@ -1022,8 +1022,8 @@ export class Runtime {
   }
 }
 
-/** Causeway's registered projects, read from a `causeway-acp` started in the
- * home folder; empty when this Causeway cannot list them. */
+/** Causeway's agents (Settings → Agents), read from a `causeway-acp` started in
+ * the home folder; empty when this Causeway cannot list them. */
 export function projectLister(host) {
   let listing;
   let failedAt = 0;
@@ -1976,8 +1976,8 @@ function views(React, ui, projects) {
     const known = listed?.some((p) => p.path === value);
     const typed = !listed?.length || other || (!!value && !known);
     const folder = field(
-      "Project folder",
-      "An absolute path, or ~/ for your home folder.",
+      "Folder",
+      "An absolute path, or ~/ for your home folder. A folder that is not a Causeway agent is not listed under Settings → Agents.",
       input(value, onChange, disabled, "~/github/my-project"),
     );
     if (!listed?.length) return folder;
@@ -1985,14 +1985,14 @@ function views(React, ui, projects) {
       React.Fragment,
       null,
       field(
-        "Project",
-        "The Causeway project this agent works in and keeps its memory for.",
+        "Causeway agent",
+        "The Causeway agent this runs as: its folder and its memory. Make one under Settings → Agents.",
         select(
           typed ? OTHER : value,
           [
-            ...(value || typed ? [] : [{ value: "", label: "Choose a project…" }]),
+            ...(value || typed ? [] : [{ value: "", label: "Choose an agent…" }]),
             ...listed.map((p) => ({ value: p.path, label: p.name })),
-            { value: OTHER, label: "Other folder…" },
+            { value: OTHER, label: "Another folder…" },
           ],
           (picked) => {
             setOther(picked === OTHER);
