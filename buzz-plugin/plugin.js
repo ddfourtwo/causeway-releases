@@ -34,6 +34,12 @@ const REQUEST_MS = 60_000;
 const LAUNCH_CAP = 5;
 const LAUNCH_WINDOW_MS = 10 * 60_000;
 const OTHER = "\u0000other";
+/** Open outcome channels are filed into their focus-area workspaces; this is
+ * how often that is checked while Buzz runs. */
+const OUTCOME_MS = 60_000;
+/** Filed channel ids kept, so a tick does not file every channel it saw again. */
+const FILED = "causeway.outcomes";
+const FILED_CAP = 500;
 
 export const DEFAULT_CONFIG = Object.freeze({
   workspace: "",
@@ -1050,6 +1056,221 @@ export function projectLister(host) {
     });
     return listing.catch(() => []);
   };
+}
+
+/* ---------------- outcome channels → focus-area workspaces ---------------- */
+
+const trimmed = (value) =>
+  typeof value === "string" ? value.trim() : "";
+
+/** The focus area one open outcome channel belongs to, as the daemon joined its
+ * agent onto it. An agent with no focus area groups by its own name, and a
+ * channel whose project is not an agent groups by the folder's name, so an
+ * outcome is never dropped for want of a registered agent. */
+export function focusOf(channel) {
+  const agent = channel?.agent ?? {};
+  const folder = trimmed(channel?.project);
+  const org = trimmed(agent.org);
+  const focus =
+    trimmed(agent.focusArea) ||
+    trimmed(agent.name) ||
+    folder.split(/[\\/]/).filter(Boolean).pop() ||
+    "";
+  if (!focus) return undefined;
+  return {
+    key: `focus:${org}/${focus}`,
+    name: focus,
+    org,
+    folder,
+    agent: trimmed(agent.name) || focus,
+  };
+}
+
+/** The open outcome channels grouped into one workspace's worth per focus area. */
+export function focusGroups(channels) {
+  const groups = new Map();
+  for (const channel of Array.isArray(channels) ? channels : []) {
+    const focus = focusOf(channel);
+    const id = trimmed(channel?.channel);
+    if (!focus || !id) continue;
+    let group = groups.get(focus.key);
+    if (!group) {
+      group = { ...focus, channels: [] };
+      groups.set(focus.key, group);
+    }
+    group.channels.push(id);
+  }
+  return [...groups.values()];
+}
+
+/** Files the open outcome channels into the workspaces their focus areas name.
+ *
+ * Workspaces are an OPTIONAL host service: an app without one keeps running
+ * agents and files nothing. The daemon lists the channels (the bridge joins
+ * each with its agent); this keeps one `causeway-acp` for the listing, asks for
+ * it on load, every minute and when the window regains focus, and remembers
+ * the channels it has filed so a tick is a read, not a write.
+ */
+export class OutcomeFiler {
+  constructor(host, workspaces, agents, storage) {
+    this.host = host;
+    this.workspaces = workspaces;
+    this.agents = agents;
+    this.storage = storage;
+    this.timer = undefined;
+    this.focus = undefined;
+    this.process = undefined;
+    this.launches = [];
+    this.home = "";
+    this.running = false;
+    this.filed = this.recall();
+  }
+
+  recall() {
+    try {
+      const value = JSON.parse(this.storage?.getItem(FILED) ?? "[]");
+      return new Set(
+        (Array.isArray(value) ? value : []).filter(
+          (id) => typeof id === "string" && id,
+        ),
+      );
+    } catch {
+      return new Set();
+    }
+  }
+
+  remember() {
+    const ids = [...this.filed].slice(-FILED_CAP);
+    this.filed = new Set(ids);
+    try {
+      this.storage?.setItem(FILED, JSON.stringify(ids));
+    } catch {
+      // A full store only means a later tick checks the assignment again.
+    }
+  }
+
+  /** On load, every minute, and when the person comes back to the window. */
+  start() {
+    void this.tick();
+    this.timer = setInterval(() => void this.tick(), OUTCOME_MS);
+    const win = globalThis.window;
+    if (win?.addEventListener) {
+      this.focus = () => void this.tick();
+      win.addEventListener("focus", this.focus);
+    }
+  }
+
+  dispose() {
+    clearInterval(this.timer);
+    const win = globalThis.window;
+    if (this.focus && win?.removeEventListener)
+      win.removeEventListener("focus", this.focus);
+    void this.process?.then((bridge) => bridge.kill(), () => undefined);
+    this.process = undefined;
+  }
+
+  /** The one `causeway-acp` the listing uses, started on first need and capped,
+   * so a broken install cannot spawn in a loop. */
+  async bridge() {
+    if (this.process) {
+      const bridge = await this.process.catch(() => undefined);
+      if (bridge && !bridge.closed) return bridge;
+      this.process = undefined;
+    }
+    const now = Date.now();
+    this.launches = this.launches.filter((at) => now - at < LAUNCH_WINDOW_MS);
+    if (this.launches.length >= LAUNCH_CAP)
+      throw new Error(
+        "causeway-acp failed to start repeatedly; filing outcome channels is off until Buzz restarts.",
+      );
+    this.launches.push(now);
+    const starting = (async () => {
+      this.home = await this.host.resolveDirectory("~");
+      return Bridge.start(this.host, this.home);
+    })();
+    this.process = starting;
+    starting.catch(() => {
+      if (this.process === starting) this.process = undefined;
+    });
+    return starting;
+  }
+
+  async channels() {
+    const bridge = await this.bridge();
+    const { channels } = await bridge.request("_causeway/outcome-channels", {});
+    return Array.isArray(channels) ? channels : [];
+  }
+
+  /** One pass: group the open channels, ensure each group's workspace, and file
+   * what is new. A group whose channels are all filed costs nothing, so a tick
+   * is one daemon read when there is no new outcome. */
+  async tick() {
+    if (this.running || !this.workspaces?.ensure || !this.workspaces?.file)
+      return;
+    this.running = true;
+    try {
+      const channels = await this.channels();
+      for (const group of focusGroups(channels)) {
+        const open = group.channels.filter((channel) => !this.filed.has(channel));
+        if (!open.length) continue;
+        let id;
+        try {
+          id = await this.workspaces.ensure(this.request(group));
+        } catch {
+          continue;
+        }
+        for (const channel of open) {
+          try {
+            await this.workspaces.file(channel, id);
+            this.filed.add(channel);
+          } catch {
+            // Left for the next tick, after whatever was wrong is fixed.
+          }
+        }
+        this.remember();
+      }
+    } catch {
+      // No daemon or no bridge: the next tick asks again.
+    } finally {
+      this.running = false;
+    }
+  }
+
+  /** What a focus area's workspace is: its key, name, the agent and folder it
+   * serves, and that agent as a default for new chats when this device can
+   * resolve its key. */
+  request(group) {
+    const agent = this.agentFor(group.folder);
+    const folder = group.folder;
+    return {
+      key: group.key,
+      name: group.name,
+      instructions: `${group.agent} works in ${folder}. Read its AGENTS.md before starting; outcomes for this focus area are filed here.`,
+      folders: folder ? [folder] : [],
+      ...(agent?.pubkey ? { agents: [agent.pubkey] } : {}),
+    };
+  }
+
+  /** The Causeway agent whose project folder is `folder`, when this device has
+   * the agent saved: its pubkey is the workspace's default agent. */
+  agentFor(folder) {
+    const want = this.path(folder);
+    if (!want) return undefined;
+    const list =
+      typeof this.agents === "function" ? (this.agents() ?? []) : [];
+    const same = (agent) => this.path(agent?.config?.workspace) === want;
+    return (
+      list.find((agent) => same(agent) && String(agent.type).endsWith(`/${TYPE_ID}`)) ??
+      list.find(same)
+    );
+  }
+
+  /** A configured folder as the daemon writes it: `~` expanded, trimmed. */
+  path(value) {
+    const path = trimmed(value);
+    if (!path) return "";
+    return this.home && path.startsWith("~") ? this.home + path.slice(1) : path;
+  }
 }
 
 /** The message renderer: the reply's prose, its card, then the numbered list
@@ -2104,6 +2325,19 @@ export function apply(ctx) {
   ctx.effect(() => () => runtime.dispose());
   const ui = ctx.reflect?.get?.("ui");
   runtime.notices = ctx.reflect?.get?.("notices");
+  // Optional: read rather than injected, so an app without the workspaces
+  // service keeps running agents and simply files nothing.
+  const workspaces = ctx.reflect?.get?.("workspaces");
+  if (workspaces?.ensure && workspaces?.file) {
+    const filer = new OutcomeFiler(
+      host,
+      workspaces,
+      () => agents.snapshot?.()?.agents ?? [],
+      globalThis.localStorage,
+    );
+    ctx.effect(() => () => filer.dispose());
+    filer.start();
+  }
   const { Create, Settings } = views(ctx.react, ui, projectLister(host));
   // Read rather than injected: a host without `conversation` must still get
   // agents, and one with it gets the cards.
