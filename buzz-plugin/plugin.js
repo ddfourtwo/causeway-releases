@@ -1103,13 +1103,25 @@ export function outcomeFocusArea(description) {
   return match ? match[1].trim() || undefined : undefined;
 }
 
-/** Outcome channels this person can see on the relay, in the daemon's shape. */
+/** The focus area a main channel's description names:
+ * `Main channel · focus-area: <name>`, set with `causeway-cli buzz
+ * describe-channel`. It puts the workspace there before any outcome exists. */
+export function mainFocusArea(description) {
+  const match = /^Main channel · focus-area: (.+?)(?: · |$)/.exec(
+    trimmed(description),
+  );
+  return match ? match[1].trim() || undefined : undefined;
+}
+
+/** Outcome and main channels this person can see on the relay, in the
+ * daemon's shape. */
 export function relayOutcomeChannels(list) {
   const out = [];
   for (const channel of Array.isArray(list) ? list : []) {
     // A closed outcome's channel is archived, and the relay still lists it.
     if (channel?.archived) continue;
-    const focusArea = outcomeFocusArea(channel?.description);
+    const focusArea =
+      outcomeFocusArea(channel?.description) ?? mainFocusArea(channel?.description);
     const id = trimmed(channel?.id);
     if (focusArea && id) out.push({ channel: id, agent: { focusArea } });
   }
