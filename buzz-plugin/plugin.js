@@ -1030,7 +1030,7 @@ export class Runtime {
   }
 }
 
-/** Causeway's agents (Settings → Agents), read from a `causeway-acp` started in
+/** Causeway's agents (Agents in the sidebar), read from a `causeway-acp` started in
  * the home folder; empty when this Causeway cannot list them. */
 export function projectLister(host) {
   let listing;
@@ -1154,7 +1154,9 @@ export function focusGroups(channels) {
  * the channels it has filed so a tick is a read, not a write.
  */
 export class OutcomeFiler {
-  constructor(host, workspaces, agents, storage, relay) {
+  constructor(host, workspaces, agents, storage, relay, notices) {
+    this.notices = notices;
+    this.waited = false;
     this.relay = relay;
     this.host = host;
     this.workspaces = workspaces;
@@ -1273,9 +1275,30 @@ export class OutcomeFiler {
     ];
   }
 
-  /** One pass: group the open channels, ensure each group's workspace, and file
-   * what is new. A group whose channels are all filed costs nothing, so a tick
-   * is one daemon read when there is no new outcome. */
+  /** This person's workspaces named after a focus area, in sidebar order. */
+  named(list, name) {
+    const wanted = name.toLowerCase();
+    return list.filter((w) => trimmed(w?.name).toLowerCase() === wanted);
+  }
+
+  /** The host has no way to delete a workspace, so the person is asked to. */
+  askToDelete(name, extra) {
+    void this.notices
+      ?.show?.({
+        title: `Delete the extra \u201c${name}\u201d workspace${extra > 1 ? "s" : ""}`,
+        description: `Causeway moved its open channels into the first \u201c${name}\u201d workspace in your sidebar. Move any other channel you want to keep there, then delete the rest.`,
+        actions: [{ id: "ok", label: "OK" }],
+      })
+      ?.catch?.(() => undefined);
+  }
+
+  /** One pass: group the open channels, find or create each group's workspace,
+   * and file what is new. A group whose channels are all filed costs nothing,
+   * so a tick is one daemon read when there is no new outcome.
+   *
+   * The workspace is found by NAME first: the host links its key to a workspace
+   * per device while the sidebar syncs between devices, so `ensure` alone made
+   * one workspace per Mac (2026-12-22). */
   async tick() {
     if (this.running || !this.workspaces?.ensure || !this.workspaces?.file)
       return;
@@ -1285,24 +1308,48 @@ export class OutcomeFiler {
       const channels = await this.channels();
       const groups = focusGroups(channels);
       this.note({ channels: channels.length, groups: groups.map((g) => g.name) });
+      const list = this.workspaces.list?.();
+      // An empty list may only mean the sidebar has not loaded yet, and creating
+      // then would duplicate what is already there: look once more next tick.
+      if (list && !list.length && groups.length && !this.waited) {
+        this.waited = true;
+        return;
+      }
       for (const group of groups) {
-        const open = group.channels.filter((channel) => !this.filed.has(channel));
+        const same = this.named(list ?? [], group.name);
+        // Duplicates are emptied into the first once per set, so a channel the
+        // person moves afterwards is left where they put it.
+        const merge =
+          same.length > 1
+            ? `merged:${same.map((w) => w.id).sort().join(",")}`
+            : "";
+        const merging = merge && !this.filed.has(merge);
+        const open = merging
+          ? group.channels
+          : group.channels.filter((channel) => !this.filed.has(channel));
         if (!open.length) continue;
-        let id;
+        let id = same[0]?.id;
         try {
-          id = await this.workspaces.ensure(this.request(group));
+          id ??= await this.workspaces.ensure(this.request(group));
         } catch (err) {
           this.note({ ensure: `${group.name}: ${err?.message ?? err}` });
           continue;
         }
+        let failed = false;
         for (const channel of open) {
           try {
             await this.workspaces.file(channel, id);
             this.filed.add(channel);
           } catch (err) {
             // Left for the next tick, after whatever was wrong is fixed.
+            failed = true;
+            this.filed.delete(channel);
             this.note({ file: `${channel}: ${err?.message ?? err}` });
           }
+        }
+        if (merging && !failed) {
+          this.filed.add(merge);
+          this.askToDelete(group.name, same.length - 1);
         }
         this.remember();
       }
@@ -2287,7 +2334,7 @@ function views(React, ui, projects) {
     const typed = !listed?.length || other || (!!value && !known);
     const folder = field(
       "Folder",
-      "An absolute path, or ~/ for your home folder. A folder that is not a Causeway agent is not listed under Settings → Agents.",
+      "An absolute path, or ~/ for your home folder. A folder that is not a Causeway agent is not listed under Agents.",
       input(value, onChange, disabled, "~/github/my-project"),
     );
     if (!listed?.length) return folder;
@@ -2296,7 +2343,7 @@ function views(React, ui, projects) {
       null,
       field(
         "Causeway agent",
-        "The Causeway agent this runs as: its folder and its memory. Make one under Settings → Agents.",
+        "The Causeway agent this runs as: its folder and its memory. Make one under Agents in the sidebar.",
         select(
           typed ? OTHER : value,
           [
@@ -2424,6 +2471,7 @@ export function apply(ctx) {
       () => agents.snapshot?.()?.agents ?? [],
       globalThis.localStorage,
       ctx.relay ?? ctx.reflect?.get?.("relay"),
+      runtime.notices,
     );
     ctx.effect(() => () => filer.dispose());
     filer.start();
