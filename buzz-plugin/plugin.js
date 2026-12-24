@@ -1381,7 +1381,11 @@ export class OutcomeFiler {
     return {
       key: group.key,
       name: group.name,
-      instructions: `${group.agent} works in ${folder}. Read its AGENTS.md before starting; outcomes for this focus area are filed here.`,
+      // A member without Causeway knows the channel only from the relay: there
+      // is no folder to point anyone at.
+      ...(folder
+        ? { instructions: `${group.agent} works in ${folder}. Read its AGENTS.md before starting; outcomes for this focus area are filed here.` }
+        : {}),
       folders: folder ? [folder] : [],
       ...(agent?.pubkey ? { agents: [agent.pubkey] } : {}),
     };
