@@ -177,6 +177,13 @@ export const CARD_CONVENTION = [
   "An answer is a message, never permission. An approval card (one with a `request`) is",
   "different: its Deny withdraws the request, and its Approve opens Causeway's dashboard, where",
   "the passkey is. Nothing in Buzz can approve anything, so never write a card that claims it can.",
+  "Buzz also draws two fenced blocks. Use one when a picture says it faster than words, and plot",
+  "only real numbers. Always state the finding in words too: charts are drawn only for people who",
+  "switched on Buzz's Charts plugin. buzz-chart holds JSON (bar, line or scatter;",
+  "line and scatter need number x values, or ISO dates with \"xType\": \"temporal\"):",
+  '{"version": 1, "type": "bar", "title": "Build minutes", "x": "step", "y": "minutes", "data": [{"step": "Tests", "minutes": 4}]}',
+  "Add \"series\": \"<field>\" for several groups; a pie or other shape is",
+  '{"version": 2, "title": "…", "option": {<ECharts option>}}. mermaid holds a Mermaid diagram.',
 ].join("\n");
 
 /** A card's id, from its body alone, so the message that carries it and the
@@ -382,6 +389,46 @@ export function parseCards(text) {
   if (plain < source.length)
     segments.push({ kind: "text", text: source.slice(plain) });
   return { segments, cards };
+}
+
+/** Blocks an app draws instead of showing: Buzz's own Charts and Mermaid plugins do in Buzz,
+ * and the dashboard draws the same two. */
+const DRAWN = ["buzz-chart", "mermaid"];
+
+/** Text split around the finished blocks an app can draw: `{ text }` or `{ language, code }`.
+ * A block inside another block is that block's text, and one still being written is text.
+ * @returns {({ text: string, language?: undefined, code?: undefined } |
+ *   { language: string, code: string, text?: undefined })[]} */
+export function drawnBlocks(text) {
+  const lines = String(text ?? "").split("\n");
+  const out = [];
+  let plain = [];
+  const flush = () => {
+    const run = plain.join("\n");
+    if (run.trim()) out.push({ text: run });
+    plain = [];
+  };
+  for (let index = 0; index < lines.length; index++) {
+    const open = lines[index].match(/^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/);
+    let close = -1;
+    if (open)
+      close = lines.findIndex((line, at) => {
+        const mark = at > index && line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+        return mark && mark[1][0] === open[1][0] && mark[1].length >= open[1].length;
+      });
+    const language = open?.[2].toLowerCase();
+    if (close > 0 && DRAWN.includes(language)) {
+      flush();
+      out.push({ language, code: lines.slice(index + 1, close).join("\n") });
+      index = close;
+    } else if (open) {
+      const end = close > 0 ? close : lines.length - 1;
+      plain.push(...lines.slice(index, end + 1));
+      index = end;
+    } else plain.push(lines[index]);
+  }
+  flush();
+  return out;
 }
 
 /** Is `text` the numbered fallback list of `card` — one line per action, in the card's own
@@ -2221,7 +2268,7 @@ export class OutcomeFiler {
 /** The message renderer: the reply's prose, its card, then the numbered list
  * the reply wrote itself. Only the fields named here are ever rendered, and
  * every one of them is a text node or a host control: no HTML, no eval. */
-export function cardMessage(React, runtime, ui, Markdown) {
+export function cardMessage(React, runtime, ui, Markdown, codeBlocks) {
   const h = React.createElement;
   const TONE = {
     info: "var(--text-subtle)",
@@ -2237,12 +2284,60 @@ export function cardMessage(React, runtime, ui, Markdown) {
     muted: "var(--text-metadata)",
   };
 
+  // One column no wider than the message, however wide a chart or a line of code is.
+  const STACK = { display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "var(--space-2)" };
+
   const prose = (text, key) => {
     const body = String(text ?? "").trim();
     if (!body) return null;
-    return Markdown
-      ? h(Markdown, { key, content: body })
-      : h("p", { key, style: { margin: 0, whiteSpace: "pre-wrap" } }, body);
+    // Buzz draws charts and diagrams in its own messages, but not in the text a plugin
+    // hands to its Markdown, so a reply with a card asks the same renderers itself.
+    const parts = drawnBlocks(body);
+    if (!parts.some((part) => rendererOf(part))) return written(body, key);
+    return h(
+      "div",
+      { key, style: STACK },
+      parts.map((part, index) => {
+        const found = rendererOf(part);
+        const { code, language } = part;
+        if (found)
+          return h(
+            "div",
+            {
+              key: index,
+              style: {
+                border: "1px solid var(--border-standard)",
+                borderRadius: "var(--radius-container)",
+                background: "var(--surface-panel)",
+              },
+            },
+            h(found.component, { key: "block", code, language }),
+            found.action
+              ? h(
+                  "div",
+                  { key: "action", style: { display: "flex", justifyContent: "end" } },
+                  h(found.action, { code, language }),
+                )
+              : null,
+          );
+        return written(
+          part.text ?? `\`\`\`${part.language}\n${part.code}\n\`\`\``,
+          index,
+        );
+      }),
+    );
+  };
+  const written = (text, key) =>
+    Markdown
+      ? h(Markdown, { key, content: text })
+      : h("p", { key, style: { margin: 0, whiteSpace: "pre-wrap" } }, text);
+  const rendererOf = ({ language }) => {
+    if (!language) return undefined;
+    try {
+      return codeBlocks?.snapshot().find((entry) => entry.matches(language));
+    } catch {
+      return undefined;
+    }
   };
 
   const clock = (iso) => {
@@ -3019,6 +3114,9 @@ export function cardMessage(React, runtime, ui, Markdown) {
   return function CausewayCard({ message }) {
     const content = String(message?.content ?? "");
     const data = message?.messageData;
+    // Buzz's Charts plugin may start after this message is on screen.
+    if (codeBlocks && React.useSyncExternalStore)
+      React.useSyncExternalStore(codeBlocks.subscribe, codeBlocks.snapshot);
     const asked = React.useMemo(() => questionIn({ messageData: data }), [data]);
     const drawn = React.useMemo(
       () => (asked ? [] : drawnSegments(parseCards(content))),
@@ -3028,7 +3126,7 @@ export function cardMessage(React, runtime, ui, Markdown) {
       const above = proseOf(content, asked);
       return h(
         "div",
-        { style: { display: "grid", gap: "var(--space-2)" } },
+        { style: STACK },
         above ? prose(above, "text") : null,
         h(Card, {
           key: "card",
@@ -3043,7 +3141,7 @@ export function cardMessage(React, runtime, ui, Markdown) {
       return h("p", { style: { margin: 0, whiteSpace: "pre-wrap" } }, content);
     return h(
       "div",
-      { style: { display: "grid", gap: "var(--space-2)" } },
+      { style: STACK },
       drawn.map((segment, index) =>
         segment.kind === "card"
           ? h(Card, {
@@ -3263,7 +3361,13 @@ export function apply(ctx) {
       title: "Causeway card",
       matches: (message) =>
         !!questionIn(message) || parseCards(message?.content).cards.length > 0,
-      component: cardMessage(ctx.react, runtime, ui, conversation.ui?.Markdown),
+      component: cardMessage(
+        ctx.react,
+        runtime,
+        ui,
+        conversation.ui?.Markdown,
+        conversation.codeBlocks,
+      ),
     });
   if (runtime.relay?.subscribe) {
     const waiting = new Waiting(runtime.relay, (card, key) => runtime.choiceSaved(card, key));
