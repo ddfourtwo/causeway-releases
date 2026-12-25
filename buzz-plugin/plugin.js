@@ -1,3 +1,4 @@
+// @ts-nocheck
 // Causeway agents for Buzz 1.0, as an installed plugin: Create agent →
 // Harness → Causeway. Each agent runs one `causeway-acp --host buzz1` in its
 // project folder, and each conversation it is in is one ACP session there,
@@ -11,11 +12,14 @@
 // The session has no Buzz tools yet: its final text is posted as its reply.
 //
 // A reply may carry a card (see CARD_LANG below): one fenced block whose body
-// is JSON, followed by the plain numbered list that stands in for it on any
-// client without this plugin. A card button asks the session a question and
-// nothing more: Causeway approvals are passkey-granted in its own dashboard.
-// A card of numbered questions draws one row of choices per question, and its
-// Send hands the session the short answer a typed reply would have carried.
+// is JSON. A question goes out as plain numbered text with the card beside it
+// in the message's `message-data` tag (A2UI v1.0), so a phone reads it and this
+// plugin draws it. Answering it, by button, by typing "1b 2a" or by reaction,
+// is a public message from the person who answered; the asking agent then marks
+// its own message answered. Causeway approvals are passkey-granted in its own
+// dashboard, and nothing here can grant one.
+//
+// Any agent in the app can ask one, through the `causeway_ask` tool.
 
 export const inject = ["agents", "host", "react"];
 
@@ -27,6 +31,12 @@ const STORE = "causeway.agents";
  * re-render or an app restart. */
 const CHOICES = "causeway.choices";
 const CHOICE_CAP = 64;
+/** Questions agents here have asked and nobody has answered yet. */
+const QUESTIONS = "causeway.questions";
+const QUESTION_CAP = 64;
+/** How often an unanswered question is checked, and for how many days. */
+const QUESTION_MS = 5_000;
+const QUESTION_DAYS = 7;
 /** A turn's run returns once Causeway has it; this bounds the whole turn. */
 const TURN_MS = 30 * 60_000;
 const REQUEST_MS = 60_000;
@@ -153,25 +163,20 @@ const APPROVAL_POLL_MS = 5000;
  * card with no configuration. Once: the session keeps it. */
 export const CARD_CONVENTION = [
   "A reply here may carry one card, which Buzz draws under it as a titled box with buttons.",
-  "When the operator has to choose, end the reply with a fenced block whose info string is",
+  "When the operator has to choose, end the reply with one fenced block whose info string is",
   "causeway-card and whose body is JSON:",
-  '{"title": "Restore causeway?", "tone": "warn", "rows": [{"label": "Rollback", "value": "sha 4f2c1a9", "state": "good"}], "actions": [{"id": "restore", "label": "Restore"}]}',
-  "then the same actions as a numbered list, for clients that cannot draw it.",
-  "title is required; tone (info, good, warn or bad), rows and their value and state are",
-  "optional; give at most 3 actions, with ids of letters, digits, dot, colon, underscore or dash.",
-  "When the operator must answer numbered questions ('1. When: a) Deploy now b) After the e2e run'",
-  "and 'Reply like \"1b 2c\"'), make that a choices card: the same block with",
-  '{"title": "Ship it?", "questions": [{"id": "when", "label": "When", "options": [{"key": "a", "label": "Deploy now"}, {"key": "b", "label": "After the e2e run"}]}, {"id": "note", "label": "Release note in", "multi": true, "options": [{"key": "a", "label": "#launch"}, {"key": "b", "label": "#support"}]}]}',
-  'instead of actions, then the same questions as the numbered list ending \'Reply like "1b 2a"\'',
-  "with each option written 'a) Deploy now'. Keys are single lowercase letters, 'multi': true",
-  "only where several picks are allowed, at most 6 questions of 8 options, and a choices card",
-  "has no actions.",
+  '{"title": "Ship it?", "rows": [{"label": "Rollback", "value": "sha 4f2c1a9"}], "questions": [{"id": "when", "label": "When", "options": [{"key": "a", "label": "Deploy now"}, {"key": "b", "label": "After the e2e run"}]}, {"id": "note", "label": "Release note in", "multi": true, "options": [{"key": "a", "label": "#launch"}, {"key": "b", "label": "#support"}]}]}',
+  "Write no numbered list of your own: the same questions are added as text for people whose",
+  "app cannot draw the card. title and questions are required, rows are optional facts above",
+  "them. Keys are single lowercase letters, 'multi': true only where several picks are allowed,",
+  "at most 6 questions of 8 options; labels are short (an option at most 32 characters).",
+  "The answer arrives as the operator's next message, its first line like \"1b 2a\", whether",
+  "they pressed a button, typed it or reacted. End your turn after asking.",
   "When a tool's answer carries a `card` field, end the reply with that block VERBATIM and its",
   "numbered list: it is already written for you, and only that block's buttons work.",
-  "A card button only sends the operator's choice back to you as a message, EXCEPT on an approval",
-  "card (one with a `request`): its Deny withdraws the request, and its Approve opens Causeway's",
-  "dashboard, where the passkey is. Nothing in Buzz can approve anything, so never write a card",
-  "that claims it can.",
+  "An answer is a message, never permission. An approval card (one with a `request`) is",
+  "different: its Deny withdraws the request, and its Approve opens Causeway's dashboard, where",
+  "the passkey is. Nothing in Buzz can approve anything, so never write a card that claims it can.",
 ].join("\n");
 
 /** A card's id, from its body alone, so the message that carries it and the
@@ -217,6 +222,11 @@ export function cardOf(body) {
   } catch {
     return undefined;
   }
+  return cardFrom(value, cardIdFor(source));
+}
+
+/** A parsed card, under every cap above, or undefined. */
+function cardFrom(value, id) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return undefined;
   const title = display(value.title, CARD_LIMITS.title);
@@ -319,7 +329,7 @@ export function cardOf(body) {
   // Questions and buttons are two ways to answer a card, never one card's both.
   if (questions.length && (actions.length || request)) return undefined;
   return Object.freeze({
-    id: cardIdFor(source),
+    id,
     title,
     tone: TONES.includes(value.tone) ? value.tone : "info",
     request,
@@ -485,7 +495,8 @@ export function drawnSegments(parsed) {
   const segments = parsed?.segments ?? [];
   const hidden = new Set();
   segments.forEach((segment, index) => {
-    if (segment.kind !== "card" || segment.card.more.length) return;
+    if (segment.kind !== "card") return;
+    if (segment.card.request && segment.card.more.length) return;
     const next = segments[index + 1];
     if (next?.kind === "text" && isFallbackList(segment.card, next.text))
       hidden.add(index + 1);
@@ -493,10 +504,767 @@ export function drawnSegments(parsed) {
   return segments.filter((_, index) => !hidden.has(index));
 }
 
-/** The one line an action press sends to its session. It reads as ordinary
- * text on a client without the plugin, so the fallback list still makes sense. */
-export function cardActionLine(card, action) {
-  return `card-action ${card.id} ${action.id}: ${oneLine(action.label)} (card: ${oneLine(card.title)})`;
+/* ---------------- questions: public, in A2UI's shape ---------------- */
+
+/** A question travels as an A2UI v1.0 surface in the message's one `message-data` tag,
+ * built only from A2UI's own basic catalog, so another client that knows A2UI can draw it.
+ * `crates/buzzrelay/src/cards.rs` writes the same bytes for a daemon-hosted agent;
+ * `install/tests/fixtures/question-cards.json` holds both to one answer. */
+export const A2UI_VERSION = "1.0";
+export const A2UI_CATALOG =
+  "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
+
+/** One reaction per option, for a question with a single pick. */
+const KEYCAPS = ["1", "2", "3", "4", "5", "6", "7", "8"].map((n) => `${n}\uFE0F\u20E3`);
+const bare = (emoji) => String(emoji ?? "").replace(/\uFE0F/g, "");
+
+/** The card as questions. A card of plain actions is one question whose options are its
+ * buttons, so there is one way to answer and one thing to settle. An approval, or a card
+ * with nothing to answer, is not a question. */
+export function asQuestion(card) {
+  if (!card || card.request) return undefined;
+  if (card.questions.length) return card;
+  if (!card.actions.length) return undefined;
+  return Object.freeze({
+    ...card,
+    actions: Object.freeze([]),
+    buttons: Object.freeze([]),
+    more: Object.freeze([]),
+    questions: Object.freeze([
+      Object.freeze({
+        id: "action",
+        label: "Choose",
+        multi: false,
+        options: Object.freeze(
+          card.actions.map((action, index) =>
+            Object.freeze({ key: "abcdefgh"[index], label: action.label }),
+          ),
+        ),
+      }),
+    ]),
+  });
+}
+
+/** One question with one pick: a press, a letter or a reaction answers it. */
+export const isQuick = (card) =>
+  card?.questions?.length === 1 && !card.questions[0].multi;
+
+const head = (card) => [
+  `**${oneLine(card.title)}**`,
+  ...card.rows.map((row) =>
+    row.value ? `${oneLine(row.label)}: ${oneLine(row.value)}` : oneLine(row.label),
+  ),
+];
+
+/** The question as text, for a phone, a notification or a client without the plugin. */
+export function questionText(card) {
+  const lines = card.questions.map(
+    (question, index) =>
+      `${index + 1}. ${oneLine(question.label)}${question.multi ? " (any)" : ""}: ${question.options
+        .map((option) => `${option.key}) ${oneLine(option.label)}`)
+        .join(" ")}`,
+  );
+  const example = card.questions
+    .map((question, index) => `${index + 1}${question.options[0].key}`)
+    .join(" ");
+  const react = isQuick(card)
+    ? `, or react ${card.questions[0].options
+        .map((option, index) => `${KEYCAPS[index]} ${oneLine(option.label)}`)
+        .join(" \u00b7 ")}`
+    : "";
+  return [...head(card), ...lines, `Reply like "${example}"${react}`].join("\n");
+}
+
+const pickedLabels = (question, picks) =>
+  question.options
+    .filter((option) => (picks[question.id] ?? []).includes(option.key))
+    .map((option) => oneLine(option.label))
+    .join(", ");
+
+/** What a settled question's message says instead of its list. */
+export function settledText(card, picks) {
+  return [
+    `**${oneLine(card.title)}**`,
+    ...card.questions.map(
+      (question, index) =>
+        `${index + 1}. ${oneLine(question.label)}: ${pickedLabels(question, picks)}`,
+    ),
+    "Answered.",
+  ].join("\n");
+}
+
+/** The answer as a message: the line a person would type, then what it means. */
+export function answerText(card, picks) {
+  return [
+    choiceAnswer(card, picks),
+    ...card.questions.map(
+      (question) => `${oneLine(question.label)}: ${pickedLabels(question, picks)}`,
+    ),
+  ].join("\n");
+}
+
+/** The picks a typed answer makes, or undefined when it does not answer the whole card.
+ * Reads the first line only, after any leading @names: "1b 2a", and for a quick question
+ * also "b" or the option's own words. */
+export function answerIn(card, text) {
+  const first = String(text ?? "").trim().split("\n")[0].trim();
+  if (isQuick(card)) {
+    // After one @word at most: "@Causeway can you do a" is a request, not an answer.
+    const said = first.replace(/^@\S+\s+/, "").replace(/[.!]+$/, "").trim().toLowerCase();
+    const option = card.questions[0].options.find(
+      ({ key, label }) => key === said || oneLine(label).toLowerCase() === said,
+    );
+    if (option) return { [card.questions[0].id]: [option.key] };
+  }
+  const match = first.match(
+    /^(?:@.*?\s)?(\d+\s*[a-z]+(?:[\s,;]*\d+\s*[a-z]+)*)[.!]*$/i,
+  );
+  if (!match) return undefined;
+  const picks = {};
+  for (const [, number, keys] of match[1].toLowerCase().matchAll(/(\d+)\s*([a-z]+)/g)) {
+    const question = card.questions[Number(number) - 1];
+    if (!question || picks[question.id]) return undefined;
+    picks[question.id] = [...new Set(keys)];
+  }
+  for (const question of card.questions) {
+    const keys = picks[question.id];
+    if (!keys || (!question.multi && keys.length !== 1)) return undefined;
+    if (!keys.every((key) => question.options.some((option) => option.key === key)))
+      return undefined;
+  }
+  return prunePicks(card, picks);
+}
+
+/** The pick a reaction makes on a quick question. */
+export function answerOf(card, emoji) {
+  if (!isQuick(card)) return undefined;
+  const at = KEYCAPS.findIndex((keycap) => bare(keycap) === bare(emoji));
+  const option = card.questions[0].options[at];
+  return option ? { [card.questions[0].id]: [option.key] } : undefined;
+}
+
+/** The A2UI envelopes for a question. `state` is its data model: `status`, the picks as
+ * `answers`, and where an answer belongs (`place`: a DM is answered in the DM). */
+export function surfaceOf(card, state = {}) {
+  const components = [
+    {
+      id: "root",
+      component: "Column",
+      children: [
+        "title",
+        ...card.rows.map((_, index) => `row-${index}`),
+        ...card.questions.map((question) => `q-${question.id}`),
+        "send",
+      ],
+    },
+    { id: "title", component: "Text", text: card.title },
+    ...card.rows.flatMap((row, index) => [
+      {
+        id: `row-${index}`,
+        component: "Row",
+        children: [`row-${index}-label`, `row-${index}-value`],
+      },
+      { id: `row-${index}-label`, component: "Text", text: row.label },
+      { id: `row-${index}-value`, component: "Text", text: row.value },
+    ]),
+    ...card.questions.map((question) => ({
+      id: `q-${question.id}`,
+      component: "ChoicePicker",
+      label: question.label,
+      variant: question.multi ? "multipleSelection" : "mutuallyExclusive",
+      options: question.options.map((option) => ({
+        label: option.label,
+        value: option.key,
+      })),
+      value: { "@path": `/answers/${question.id}` },
+    })),
+    {
+      id: "send",
+      component: "Button",
+      child: "send-label",
+      variant: "primary",
+      action: { event: { name: "answer", context: { answers: { "@path": "/answers" } } } },
+    },
+    { id: "send-label", component: "Text", text: "Send" },
+  ];
+  const surfaceId = card.id;
+  return {
+    a2ui: [
+      { version: A2UI_VERSION, createSurface: { surfaceId, catalogId: A2UI_CATALOG } },
+      { version: A2UI_VERSION, updateComponents: { surfaceId, components } },
+      {
+        version: A2UI_VERSION,
+        updateDataModel: {
+          surfaceId,
+          path: "/",
+          value: { status: "open", answers: {}, place: "thread", ...state },
+        },
+      },
+    ],
+  };
+}
+
+const record = (value) =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+
+function dataOf(message) {
+  const source = message?.messageData;
+  if (typeof source !== "string" || !source || source.length > 32_768) return undefined;
+  try {
+    const value = JSON.parse(source);
+    return record(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The question a message carries, with its state, or undefined. The tag is untrusted:
+ * the card goes through the same caps as a written one, and anything else is text. */
+export function questionIn(message) {
+  const envelopes = dataOf(message)?.a2ui;
+  if (!Array.isArray(envelopes) || envelopes.length !== 3) return undefined;
+  if (!envelopes.every((one) => record(one) && one.version === A2UI_VERSION))
+    return undefined;
+  const [create, update, model] = envelopes;
+  const surfaceId = create.createSurface?.surfaceId;
+  if (typeof surfaceId !== "string" || !ACTION_ID.test(surfaceId)) return undefined;
+  if (create.createSurface.catalogId !== A2UI_CATALOG) return undefined;
+  if (
+    update.updateComponents?.surfaceId !== surfaceId ||
+    model.updateDataModel?.surfaceId !== surfaceId ||
+    model.updateDataModel.path !== "/"
+  )
+    return undefined;
+  const components = update.updateComponents.components;
+  const state = model.updateDataModel.value;
+  if (!Array.isArray(components) || !record(state)) return undefined;
+  const byId = new Map(
+    components.filter(record).map((component) => [component.id, component]),
+  );
+  const root = byId.get("root");
+  if (root?.component !== "Column" || !Array.isArray(root.children)) return undefined;
+  const text = (id) => {
+    const component = byId.get(id);
+    return component?.component === "Text" ? component.text : undefined;
+  };
+  const value = { title: undefined, rows: [], questions: [] };
+  for (const id of root.children) {
+    const component = byId.get(id);
+    if (component?.component === "Text" && value.title === undefined)
+      value.title = component.text;
+    else if (component?.component === "Row" && Array.isArray(component.children))
+      value.rows.push({
+        label: text(component.children[0]),
+        value: text(component.children[1]) || undefined,
+      });
+    else if (component?.component === "ChoicePicker" && Array.isArray(component.options))
+      value.questions.push({
+        id: String(id).replace(/^q-/, ""),
+        label: component.label,
+        multi: component.variant === "multipleSelection",
+        options: component.options.map((option) => ({
+          key: option?.value,
+          label: option?.label,
+        })),
+      });
+    else if (component?.component !== "Button") return undefined;
+  }
+  const card = cardFrom(value, surfaceId);
+  if (!card?.questions.length) return undefined;
+  const picks = prunePicks(card, state.answers);
+  const answered = state.status === "answered" && !!choiceAnswer(card, picks);
+  return {
+    card,
+    place: state.place === "channel" ? "channel" : "thread",
+    answered: answered
+      ? {
+          picks,
+          by: typeof state.by === "string" ? state.by : "",
+          at: typeof state.at === "string" ? state.at : "",
+          via: typeof state.via === "string" ? state.via : "",
+        }
+      : undefined,
+  };
+}
+
+/** The question message `id` this message answers by its signed action, if any. */
+export function answersQuestion(tags) {
+  const data = (tags ?? []).filter(([name]) => name === "message-data");
+  if (data.length !== 1) return undefined;
+  const action = dataOf({ messageData: data[0][1] })?.a2ui?.action;
+  const question = action?.name === "answer" ? action.context?.question : undefined;
+  return typeof question === "string" ? question : undefined;
+}
+
+/** A reply that asks something, as it is published: text anyone can read, and the
+ * question beside it. Undefined when it asks nothing, carries an approval, or holds more
+ * than one card: those go out as they were written. */
+export function published(text, state) {
+  const { segments, cards } = parseCards(text);
+  if (cards.length !== 1) return undefined;
+  const card = asQuestion(cards[0]);
+  if (!card) return undefined;
+  const at = segments.findIndex((segment) => segment.kind === "card");
+  const after = segments[at + 1]?.text ?? "";
+  const listed = isFallbackList(cards[0], after) ? "" : after.trim();
+  const prose = [(segments[at - 1]?.text ?? "").trim(), listed].filter(Boolean).join("\n\n");
+  return {
+    card,
+    prose,
+    content: [prose, questionText(card)].filter(Boolean).join("\n\n"),
+    data: JSON.stringify(surfaceOf(card, state)),
+  };
+}
+
+/** The message without the list its card already draws. */
+export function proseOf(content, asked) {
+  const text = String(content ?? "");
+  const drawn = asked.answered
+    ? settledText(asked.card, asked.answered.picks)
+    : questionText(asked.card);
+  return text.endsWith(drawn) ? text.slice(0, -drawn.length).trim() : text;
+}
+
+const tagOf = (event, name, marker) =>
+  event?.tags?.find((tag) => tag[0] === name && (marker === undefined || tag[3] === marker))?.[1];
+
+/** The root of the thread an event is in, or undefined at the top of a channel. */
+const threadOf = (event) => tagOf(event, "e", "root") ?? tagOf(event, "e", "reply");
+
+/** Questions asked by agents this app runs, until their answer is accepted.
+ *
+ * The asking agent alone settles its question: it edits its own message, which is the
+ * only edit Buzz accepts for it. So this watches as that agent, takes the first complete
+ * answer from its owner, and says so in the message. A later answer stays in the thread
+ * and changes nothing. */
+export class Questions {
+  constructor(agents, storage, relay, typed) {
+    this.agents = agents;
+    this.storage = storage;
+    this.relay = relay;
+    /** Answers typed in Causeway's own dashboard for an item, when it can say. */
+    this.typed = typed;
+    /** Question id → the client of the tool call that asked it. A plugin may hold a
+     * handle only for its own agents; another plugin's agent settles through this. */
+    this.clients = new Map();
+    this.timer = undefined;
+    this.running = false;
+    this.items = this.recall();
+    if (this.items.length) this.watch();
+  }
+
+  recall() {
+    try {
+      const value = JSON.parse(this.storage?.getItem(QUESTIONS) ?? "[]");
+      return (Array.isArray(value) ? value : []).filter(
+        (item) =>
+          record(item) &&
+          typeof item.id === "string" &&
+          typeof item.agent === "string" &&
+          Array.isArray(item.card?.questions),
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  remember() {
+    try {
+      this.storage?.setItem(QUESTIONS, JSON.stringify(this.items));
+    } catch {
+      // A full store only means a restart forgets which questions are open.
+    }
+  }
+
+  open(item, client) {
+    // Asked again in the same place: from here a typed "1a" answers the newer question,
+    // and only a press or a reaction names the older one.
+    for (const one of this.items)
+      if (
+        one.agent === item.agent &&
+        one.channel === item.channel &&
+        one.place === item.place &&
+        one.root === item.root
+      )
+        one.until ??= item.at;
+    this.items = [...this.items.filter((one) => one.id !== item.id), item].slice(
+      -QUESTION_CAP,
+    );
+    if (client) this.clients.set(item.id, client);
+    this.remember();
+    this.watch();
+  }
+
+  close(id) {
+    this.items = this.items.filter((item) => item.id !== id);
+    this.clients.delete(id);
+    this.remember();
+    if (!this.items.length) this.dispose();
+  }
+
+  /** Runs only while something is unanswered. */
+  watch() {
+    this.timer ??= setInterval(() => void this.tick(), QUESTION_MS);
+    this.timer.unref?.();
+  }
+
+  dispose() {
+    clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
+  as(item) {
+    return this.clients.get(item.id) ?? this.agents.handle?.(item.agent);
+  }
+
+  isDirect(channel) {
+    try {
+      const list = this.relay?.snapshot?.()?.session?.channels?.list?.()?.channels ?? [];
+      const found = list.find((one) => one.id === channel);
+      // A group DM still needs the mention.
+      return found?.channelType === "dm" && !(found.members?.length > 2);
+    } catch {
+      return false;
+    }
+  }
+
+  async tick(now = Date.now()) {
+    if (this.running) return;
+    this.running = true;
+    this.ticks = (this.ticks ?? 0) + 1;
+    try {
+      for (const item of [...this.items]) {
+        const age = now - item.at * 1000;
+        if (age > QUESTION_DAYS * 86_400_000) this.close(item.id);
+        // An old question is asked about every five minutes, not every few seconds.
+        else if (age < 3_600_000 || this.ticks % 30 === 0)
+          await this.check(item).catch(() => undefined);
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+
+  /** Whether `event` was written where this question's answers go. */
+  inPlace(item, event) {
+    const root = threadOf(event);
+    return item.place === "channel" ? !root : root === (item.root ?? item.id);
+  }
+
+  async check(item) {
+    const client = this.as(item);
+    if (!client) return;
+    const events = await client.query([
+      { kinds: [9], "#h": [item.channel], authors: [item.owner], since: item.at, limit: 50 },
+      { kinds: [7], "#e": [item.id], authors: [item.owner], limit: 20 },
+    ]);
+    const answers = [...events]
+      .filter((event) => event.pubkey === item.owner)
+      .sort((a, b) => a.created_at - b.created_at)
+      .flatMap((event) => {
+        if (event.kind === 7) {
+          const picks = answerOf(item.card, event.content);
+          return picks ? [{ picks, event, via: "reaction" }] : [];
+        }
+        const names = answersQuestion(event.tags);
+        if (names ? names !== item.id : !this.inPlace(item, event)) return [];
+        if (!names && event.created_at >= (item.until ?? Infinity)) return [];
+        const picks = answerIn(item.card, event.content);
+        return picks ? [{ picks, event, via: "message" }] : [];
+      });
+    const [first] = answers;
+    if (first) return this.accept(item, first);
+    const typed = await this.typed?.(item).catch(() => undefined);
+    if (typed) return this.settle(item, typed.picks, { by: item.owner, at: typed.at, via: "causeway" });
+  }
+
+  async accept(item, { picks, event, via }) {
+    // Buzz starts a turn for a message that names the agent, and for any in a DM with it.
+    // It starts none for a reaction, or for a bare "1b" in a thread: tell the agent then.
+    const heard =
+      via === "message" &&
+      (event.tags.some(([name, value]) => name === "p" && value === item.pubkey) ||
+        this.isDirect(item.channel));
+    if (!heard && !item.told) {
+      this.agents.wake(item.agent, {
+        channel: item.channel,
+        ...(item.place === "channel" ? { topLevel: true } : { root: item.root ?? item.id }),
+        text: `The owner answered the question "${oneLine(item.card.title)}" ${
+          via === "reaction" ? "with a reaction" : "in the thread"
+        }:\n${answerText(item.card, picks)}`,
+      });
+      item.told = true;
+      this.remember();
+    }
+    await this.settle(item, picks, {
+      by: event.pubkey,
+      at: new Date(event.created_at * 1000).toISOString(),
+      via,
+    });
+  }
+
+  async settle(item, picks, state) {
+    const client = this.as(item);
+    if (!client) throw new Error("This agent is not running here.");
+    await client.publish({
+      kind: 40003,
+      content: [item.prose, settledText(item.card, picks)].filter(Boolean).join("\n\n"),
+      tags: [
+        ["h", item.channel],
+        ["e", item.id],
+        [
+          "message-data",
+          JSON.stringify(
+            surfaceOf(item.card, {
+              status: "answered",
+              answers: picks,
+              place: item.place,
+              ...state,
+            }),
+          ),
+        ],
+      ],
+    });
+    this.close(item.id);
+  }
+}
+
+/** The one tool every agent session in this app gets. */
+export function askTool(questions) {
+  return {
+    name: "causeway_ask",
+    description:
+      "Ask your owner to choose, as a card with buttons in this conversation. They can press a button, type like \"1b 2a\", or react to a single question. The answer arrives as your next message here; end your turn after asking. The card closes itself once answered; if you got an answer and the card still shows open, call this with settle. An answer is a reply, never permission for something that needs approval.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: `At most ${CARD_LIMITS.title} characters.` },
+        text: { type: "string", description: "Optional message above the card." },
+        questions: {
+          type: "array",
+          description: `1 to ${CARD_LIMITS.questions} questions.`,
+          items: {
+            type: "object",
+            properties: {
+              label: { type: "string", description: `At most ${CARD_LIMITS.label} characters.` },
+              options: {
+                type: "array",
+                items: { type: "string" },
+                description: `1 to ${CARD_LIMITS.options} options of at most ${CARD_LIMITS.optionLabel} characters.`,
+              },
+              multi: { type: "boolean", description: "Several picks allowed." },
+            },
+            required: ["label", "options"],
+            additionalProperties: false,
+          },
+        },
+        settle: {
+          type: "object",
+          description: "Close your own question: its message id and the answer, as \"1b 2a\".",
+          properties: { question: { type: "string" }, answer: { type: "string" } },
+          required: ["question", "answer"],
+          additionalProperties: false,
+        },
+      },
+      additionalProperties: false,
+    },
+    async call(client, context, args) {
+      if (args.settle) {
+        const { question, answer } = args.settle;
+        const item = questions.items.find((one) => one.id === question);
+        if (!item || item.pubkey !== client.pubkey)
+          throw new Error("That is not an open question of yours.");
+        const picks = answerIn(item.card, answer);
+        if (!picks) throw new Error(`Write the whole answer, like "${choiceAnswer(item.card, Object.fromEntries(item.card.questions.map((one) => [one.id, [one.options[0].key]])))}".`);
+        questions.clients.set(item.id, client);
+        await questions.settle(item, picks, {
+          by: item.owner,
+          at: new Date().toISOString(),
+          via: "message",
+        });
+        return "closed";
+      }
+      if (!context?.channel) throw new Error("There is no conversation here to ask in.");
+      if (!client.owner) throw new Error("This app does not know your owner, so nobody could answer.");
+      const card = cardOf(
+        JSON.stringify({
+          title: args.title,
+          questions: (Array.isArray(args.questions) ? args.questions : []).map(
+            (question, index) => ({
+              id: `q${index + 1}`,
+              label: question?.label,
+              multi: question?.multi === true,
+              options: (Array.isArray(question?.options) ? question.options : []).map(
+                (label, at) => ({ key: "abcdefghi"[at], label }),
+              ),
+            }),
+          ),
+        }),
+      );
+      if (!card?.questions.length)
+        throw new Error(
+          `Give a title and 1 to ${CARD_LIMITS.questions} questions, each with a label and 1 to ${CARD_LIMITS.options} options, within the length limits.`,
+        );
+      const prose = typeof args.text === "string" ? args.text.trim() : "";
+      const place = context.topLevel || !context.root ? "channel" : "thread";
+      const state = { place };
+      const event = await client.publish({
+        kind: 9,
+        content: [prose, questionText(card)].filter(Boolean).join("\n\n"),
+        tags: [
+          ["h", context.channel],
+          ...(place === "thread"
+            ? context.sourceRoot && context.sourceRoot !== context.root
+              ? [
+                  ["e", context.sourceRoot, "", "root"],
+                  ["e", context.root, "", "reply"],
+                ]
+              : [["e", context.root, "", "reply"]]
+            : []),
+          ["p", client.owner],
+          ["message-data", JSON.stringify(surfaceOf(card, state))],
+        ],
+      });
+      questions.open(
+        {
+          id: event.id,
+          agent: client.key,
+          pubkey: client.pubkey,
+          owner: client.owner,
+          channel: context.channel,
+          ...(place === "thread" ? { root: context.sourceRoot ?? context.root } : {}),
+          place,
+          at: event.created_at,
+          prose,
+          card,
+        },
+        client,
+      );
+      return `asked (${event.id}). End your turn; the answer arrives as your next message here.`;
+    },
+  };
+}
+
+/** Questions waiting for the person at this app, for the sidebar card and the Dock count.
+ * Read once from the relay when it connects, then kept by its live events. */
+export class Waiting {
+  constructor(relay, submitted) {
+    this.relay = relay;
+    this.submitted = submitted;
+    this.open = new Map();
+    this.settled = new Set();
+    this.rows = Object.freeze([]);
+    this.listeners = new Set();
+    this.session = undefined;
+    this.stopLive = undefined;
+    this.stop = relay?.subscribe?.(() => this.connect());
+    this.connect();
+  }
+
+  dispose() {
+    this.stop?.();
+    this.stopLive?.();
+    this.session = undefined;
+    this.listeners.clear();
+  }
+
+  subscribe = (listener) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  snapshot = () => this.rows;
+
+  connect() {
+    const snapshot = this.relay?.snapshot?.();
+    const session = snapshot?.status === "ready" ? snapshot.session : undefined;
+    if (!session || session === this.session) return;
+    this.stopLive?.();
+    this.session = session;
+    this.viewer = snapshot.viewer ?? session.viewer;
+    this.origin = snapshot.origin ?? "";
+    this.open.clear();
+    this.settled.clear();
+    this.refresh();
+    this.stopLive = session.subscribeLive?.(({ events }) => this.take(events), { replay: true });
+    void this.read(session).catch(() => undefined);
+  }
+
+  async read(session) {
+    if (!session.read || !this.viewer) return;
+    const since = Math.floor(Date.now() / 1000) - QUESTION_DAYS * 86_400;
+    const asked = await session.read([
+      { kinds: [9], "#p": [this.viewer], since, limit: 200 },
+    ]);
+    if (this.session !== session) return;
+    const ids = asked.filter((event) => this.asks(event)).map((event) => event.id);
+    const edits = ids.length
+      ? await session.read([{ kinds: [40003], "#e": ids, limit: 500 }])
+      : [];
+    if (this.session === session) this.take([...asked, ...edits]);
+  }
+
+  data(event) {
+    const data = event.tags.filter((tag) => tag[0] === "message-data");
+    return data.length === 1 ? questionIn({ messageData: data[0][1] }) : undefined;
+  }
+
+  asks(event) {
+    return (
+      event.kind === 9 &&
+      event.pubkey !== this.viewer &&
+      event.tags.some(([name, value]) => name === "p" && value === this.viewer) &&
+      !!this.data(event)
+    );
+  }
+
+  take(events) {
+    for (const event of events ?? []) {
+      if (this.asks(event)) {
+        const { card, answered } = this.data(event);
+        if (!answered)
+          this.open.set(event.id, {
+            id: event.id,
+            by: event.pubkey,
+            channel: tagOf(event, "h"),
+            root: threadOf(event),
+            at: event.created_at,
+            title: card.title,
+            key: choiceKey({ id: event.id }, card),
+            card,
+          });
+      } else if (event.kind === 40003) {
+        // Only the asker's own edit settles it; checked against the question below.
+        if (this.data(event)?.answered)
+          this.settled.add(`${tagOf(event, "e")}:${event.pubkey}`);
+      } else if (event.kind === 5 || event.kind === 9005)
+        for (const [name, value] of event.tags) if (name === "e") this.open.delete(value);
+    }
+    this.refresh();
+  }
+
+  refresh() {
+    this.rows = Object.freeze(
+      [...this.open.values()]
+        .filter((row) => !this.settled.has(`${row.id}:${row.by}`))
+        .filter((row) => !this.submitted(row.card, row.key))
+        .sort((a, b) => a.at - b.at),
+    );
+    for (const listener of this.listeners) listener();
+  }
+
+  target(row) {
+    return {
+      version: 1,
+      kind: "conversation",
+      scope: { viewer: this.viewer, communityOrigin: this.origin },
+      channelId: row.channel,
+      messageId: row.id,
+      ...(row.root ? { threadRootId: row.root } : {}),
+    };
+  }
+
+  count = (allows) => this.rows.filter((row) => allows(this.target(row))).length;
 }
 
 /** One `causeway-acp` process: JSON-RPC over its stdin and stdout. */
@@ -640,11 +1408,17 @@ export class Runtime {
     this.storage = storage;
     /** agent key → { project, bridge: Promise<Bridge>, sessions, launches } */
     this.agents = new Map();
-    /** card id → how to send one of its actions back. */
+    /** card id → the `causeway-acp` and agent it came from, for an approval. */
     this.cards = new Map();
     /** The host's `notices` service, when it has one. */
     this.notices = undefined;
     this.noticing = false;
+    /** The person's own connection, which signs their answers. */
+    this.relay = undefined;
+    /** Set where agents run: the questions they have open. */
+    this.questions = undefined;
+    /** Told when an answer goes out, so the waiting list drops it at once. */
+    this.onAnswer = () => undefined;
   }
 
   cursorKey(agent, conversation) {
@@ -703,16 +1477,6 @@ export class Runtime {
       // A full store only means the card asks again after a restart.
     }
     return { at, picks: kept };
-  }
-
-  forgetChoice(card, key) {
-    const store = this.choiceStore();
-    delete store[key ?? card?.id];
-    try {
-      this.storage?.setItem(CHOICES, JSON.stringify(store));
-    } catch {
-      // Nothing to undo in a store that never held it.
-    }
   }
 
   /** The agent's `causeway-acp`, started on first use in `project`, and
@@ -775,9 +1539,56 @@ export class Runtime {
     return session;
   }
 
-  post(delivery, conversation, scope, text, options) {
+  /** Posts a turn's reply. One that asks something carries its question beside the text,
+   * and is watched until it is answered. */
+  async post(delivery, conversation, scope, text, options) {
     const { agent } = delivery;
-    if (typeof agent.publish === "function" && answersAtTopLevel(delivery, conversation, scope))
+    const direct = answersAtTopLevel(delivery, conversation, scope);
+    const top = !!conversation.topLevel || direct;
+    const event = delivery.trigger?.event;
+    const root = conversation.root ?? threadOf(event) ?? event?.id;
+    const place = top ? "channel" : "thread";
+    const asked =
+      typeof agent.publish === "function" && agent.owner && (top || root)
+        ? published(text, { place })
+        : undefined;
+    if (asked) {
+      const { sourceRoot } = conversation;
+      const sent = await agent.publish({
+        kind: 9,
+        content: asked.content,
+        tags: [
+          ["h", conversation.channel],
+          ...(top ? [] : [
+            ...(sourceRoot ? [["e", sourceRoot, "", "root"]] : []),
+            ["e", root, "", "reply"],
+          ]),
+          ["p", agent.owner],
+          ["message-data", asked.data],
+        ],
+      });
+      this.questions?.open({
+        id: sent.id,
+        agent: agent.key,
+        pubkey: agent.pubkey,
+        owner: agent.owner,
+        channel: conversation.channel,
+        ...(top ? {} : { root: sourceRoot ?? root }),
+        place,
+        at: sent.created_at,
+        prose: asked.prose,
+        card: asked.card,
+        conversation: conversation.key,
+      });
+      void this.announce(asked.card, {
+        id: sent.id,
+        channelId: conversation.channel,
+        authorId: agent.pubkey,
+        ...(top ? {} : { threadRootId: sourceRoot ?? root }),
+      }).catch(() => undefined);
+      return;
+    }
+    if (typeof agent.publish === "function" && direct)
       return agent.publish({
         kind: 9,
         content: text,
@@ -833,10 +1644,8 @@ export class Runtime {
         session.prompted = true;
         const reply = await bridge.prompt(sessionId, text);
         this.saveCursor(agent, conversation, prompt.cursor);
-        const card = parseCards(reply).cards[0];
-        if (card) this.hold(bridge, session, agent, conversation, cfg.scope, reply);
+        this.hold(bridge, agent, reply);
         if (reply.trim()) await this.post(delivery, conversation, cfg.scope, reply.trim());
-        if (card) void this.announce(card).catch(() => undefined);
         return { ok: true };
       });
       session.tail = turn.catch(() => undefined);
@@ -898,120 +1707,116 @@ export class Runtime {
     return config(this.cards.get(card?.id)?.agent?.config).dashboard;
   }
 
-  /** Remembers how to send this reply's cards back. Keyed by the card's own
-   * id, so the message that carries it finds the same entry without the host
+  /** Remembers which `causeway-acp` a reply's approval came from. Keyed by the card's
+   * own id, so the message that carries it finds the same entry without the host
    * telling us anything about the message. */
-  hold(bridge, session, agent, conversation, scope, reply) {
+  hold(bridge, agent, reply) {
     for (const card of parseCards(reply).cards) {
+      if (!card.request) continue;
       this.cards.delete(card.id);
-      this.cards.set(card.id, {
-        bridge,
-        session,
-        agent,
-        conversation,
-        scope,
-        busy: new Set(),
-      });
+      this.cards.set(card.id, { bridge, agent });
       if (this.cards.size > 64) this.cards.delete(this.cards.keys().next().value);
     }
   }
 
-  /** Sends one card action to the session as a turn, in order with whatever
-   * it is already doing, and posts the answer where the card was. */
-  async press(cardId, actionId, card) {
-    const held = this.cards.get(cardId);
-    if (!held)
-      return {
-        ok: false,
-        reason:
-          "This card is no longer connected to its Causeway session. Reply in the thread with the action's number instead; approvals happen in Causeway.",
-      };
-    const action = card?.actions?.find((candidate) => candidate.id === actionId);
-    if (!action) return { ok: false, reason: "That action is not on this card." };
-    if (held.busy.has(actionId)) return { ok: true };
-    held.busy.add(actionId);
-    const text = cardActionLine(card, action);
-    const turn = held.session.tail.then(async () => {
-      const sessionId = await held.session.id;
-      const reply = await held.bridge.prompt(sessionId, text);
-      this.hold(held.bridge, held.session, held.agent, held.conversation, held.scope, reply);
-      if (reply.trim())
-        await this.kit.reply(held.agent, held.conversation, reply.trim());
-      return { ok: true };
+  /** An answer to `item` typed in Causeway's own dashboard, or undefined. Known only
+   * while the session that asked is running here. */
+  async typedAnswer(item) {
+    if (!item.conversation) return undefined;
+    const entry = this.agents.get(item.agent);
+    const session = entry?.sessions.get(item.conversation);
+    if (!session || session.bridge.closed) return undefined;
+    const { answers } = await session.bridge.request("_causeway/answers", {
+      sessionId: await session.id,
+      since: item.at,
     });
-    held.session.tail = turn.catch(() => undefined);
-    try {
-      return await turn;
-    } catch (error) {
-      return { ok: false, reason: message(error) };
-    } finally {
-      held.busy.delete(actionId);
+    for (const { text, at } of Array.isArray(answers) ? answers : []) {
+      const picks = at < (item.until ?? Infinity) && answerIn(item.card, text);
+      if (picks) return { picks, at: new Date(at * 1000).toISOString() };
     }
+    return undefined;
   }
 
-  /** Hands a choices card's answer to its session as the operator's own turn, in
-   * order with whatever it is already doing — exactly the short line the fallback
-   * list asks for ("1abd 2b"), never a channel message. The card settles when the
-   * session has the answer, so a restart does not ask again; a hand-off that never
-   * arrived unsays it. */
-  async choose(cardId, card, picks, key) {
-    const held = this.cards.get(cardId);
-    if (!held)
-      return {
-        ok: false,
-        reason:
-          "This card is no longer connected to its Causeway session. Reply in the thread with your answer instead.",
-      };
-    const answer = choiceAnswer(card, picks);
-    if (!answer) return { ok: false, reason: "Answer every question first." };
+  /** Answers a question as the person at this app: a signed message beside the question,
+   * which everyone in the conversation sees and the asking agent is named in. Its first
+   * line is what they would have typed, so an agent needs nothing special to read it. */
+  async answer(message, card, picks, key, place = "thread") {
+    const text = choiceAnswer(card, picks);
+    if (!text) return { ok: false, reason: "Answer every question first." };
     const done = this.choiceSaved(card, key);
     if (done) return { ok: true, saved: done };
-    if (held.busy.has(CHOICES)) return { ok: true };
-    held.busy.add(CHOICES);
-    const turn = held.session.tail.then(async () => {
-      const sessionId = await held.session.id;
-      const saved = this.saveChoice(card, picks, key);
-      let reply;
-      try {
-        reply = await held.bridge.prompt(sessionId, answer);
-      } catch (error) {
-        this.forgetChoice(card, key);
-        throw error;
-      }
-      this.hold(held.bridge, held.session, held.agent, held.conversation, held.scope, reply);
-      if (reply.trim())
-        await this.kit.reply(held.agent, held.conversation, reply.trim());
-      return { ok: true, saved };
-    });
-    held.session.tail = turn.catch(() => undefined);
+    const snapshot = this.relay?.snapshot?.();
+    const outbox = snapshot?.status === "ready" ? snapshot.session?.outbox : undefined;
+    if (!outbox?.send || !message?.id || !message.channelId)
+      return {
+        ok: false,
+        reason: `This app cannot send the answer right now. Reply "${text}" instead.`,
+      };
+    const root = message.threadRootId;
+    const picked = prunePicks(card, picks);
     try {
-      return await turn;
+      outbox.send({
+        kind: 9,
+        content: answerText(card, picked),
+        tags: [
+          ["h", message.channelId],
+          // A question asked at the top of a DM is answered there: a thread under it
+          // would be a different conversation to the agent.
+          ...(place === "channel" && !root
+            ? []
+            : root && root !== message.id
+              ? [
+                  ["e", root, "", "root"],
+                  ["e", message.id, "", "reply"],
+                ]
+              : [["e", message.id, "", "reply"]]),
+          ["p", message.signerId ?? message.authorId],
+          [
+            "message-data",
+            JSON.stringify({
+              a2ui: {
+                version: A2UI_VERSION,
+                action: {
+                  name: "answer",
+                  surfaceId: card.id,
+                  sourceComponentId: "send",
+                  timestamp: new Date().toISOString(),
+                  context: { question: message.id, answers: picked },
+                },
+              },
+            }),
+          ],
+        ],
+      });
     } catch (error) {
-      return { ok: false, reason: message(error) };
-    } finally {
-      held.busy.delete(CHOICES);
+      return { ok: false, reason: error instanceof Error ? error.message : String(error) };
     }
+    const saved = this.saveChoice(card, picked, key);
+    this.onAnswer();
+    return { ok: true, saved };
   }
 
-  /** One notice for a card that arrived while the window is elsewhere. The
-   * list in the message stays the complete path: a notice holds three actions
-   * at most, and reading it is optional. */
-  async announce(card) {
-    if (!card.buttons.length || !this.notices?.show || this.noticing) return;
+  /** One notice for a quick question that arrived while the window is elsewhere. A
+   * notice holds three buttons, so a longer one waits in its message. */
+  async announce(card, message) {
+    const options = isQuick(card) ? card.questions[0].options : [];
+    if (!options.length || options.length > CARD_LIMITS.buttons) return;
+    if (!this.notices?.show || this.noticing) return;
     if (globalThis.document?.visibilityState === "visible") return;
     this.noticing = true;
     try {
       const picked = await this.notices.show({
         title: card.title,
-        ...(card.more.length
-          ? { description: "The full list is in the message." }
-          : {}),
-        actions: card.buttons.map((action) => ({
-          id: action.id,
-          label: action.label,
-        })),
+        actions: options.map((option) => ({ id: option.key, label: option.label })),
       });
-      if (picked) await this.press(card.id, picked, card);
+      if (picked)
+        await this.answer(
+          message,
+          card,
+          { [card.questions[0].id]: [picked] },
+          choiceKey(message, card),
+          message.threadRootId ? "thread" : "channel",
+        );
     } finally {
       this.noticing = false;
     }
@@ -1506,7 +2311,7 @@ export function cardMessage(React, runtime, ui, Markdown) {
     ...BUTTON,
     background: "var(--bg-panel)",
     color: "var(--text-standard)",
-    border: "1px solid var(--border-control)",
+    border: "1px solid var(--border-input)",
   };
   const PILL_TONE = {
     warn: { background: "var(--affordance-warning)", color: "var(--text-warning)" },
@@ -1523,7 +2328,7 @@ export function cardMessage(React, runtime, ui, Markdown) {
     gap: "0.375rem",
     padding: "0.3125rem 0.75rem",
     borderRadius: "var(--radius-capsule)",
-    border: "1px solid var(--border-control)",
+    border: "1px solid var(--border-input)",
     background: "var(--bg-panel)",
     color: "var(--text-standard)",
     font: "inherit",
@@ -1811,12 +2616,11 @@ export function cardMessage(React, runtime, ui, Markdown) {
     );
   }
 
-  /** A Causeway session's numbered questions: one row of lettered choices per
-   * question and one Send, which hands the session exactly the short answer a
-   * typed reply would ("1abd 2b"). Send waits until every question is answered,
-   * a question marked `multi` takes several picks, and once sent the card greys
-   * out and lists what was chosen. */
-  function Choices({ card, storeKey }) {
+  /** An agent's question: one row of lettered choices per question. A single question
+   * with one pick is answered by the press itself; anything more waits for Send, which
+   * is enabled once every question has an answer. Sent is not settled: the card says
+   * "Submitted" until the asking agent marks its message answered. */
+  function Choices({ card, storeKey, message: asked, place, answered }) {
     const start = React.useMemo(
       () => runtime.choiceSaved(card, storeKey),
       [card.id, storeKey],
@@ -1825,22 +2629,30 @@ export function cardMessage(React, runtime, ui, Markdown) {
     const [picks, setPicks] = React.useState(() => start?.picks ?? {});
     const [busy, setBusy] = React.useState(false);
     const [note, setNote] = React.useState("");
-    const settled = !!saved;
+    const quick = isQuick(card);
+    const settled = !!answered || !!saved;
+    const shown = answered?.picks ?? (settled ? saved.picks : picks);
+    const viewer = runtime.relay?.snapshot?.()?.viewer;
+    const mine = !answered || !answered.by || answered.by === viewer;
     const sendable = choiceSend(card, picks);
     const ready = sendable.enabled;
     const open = card.questions.filter(
       (question) => !(picks[question.id] ?? []).length,
     ).length;
-    const settledAt = settled ? clock(saved.at) : "";
-    const pill = settled
+    const settledAt = settled ? clock(answered?.at || saved?.at) : "";
+    const when = settledAt ? ` \u00b7 ${settledAt}` : "";
+    const pill = answered
       ? {
-          text: `Answered by you${settledAt ? ` \u00b7 ${settledAt}` : ""}`,
+          text: `${mine ? "Answered by you" : "Answered"}${answered.via === "causeway" ? " in Causeway" : ""}${when}`,
           tone: "plain",
         }
-      : { text: "Waiting for you", tone: "warn" };
+      : settled
+        ? { text: `Submitted${when}`, tone: "plain" }
+        : { text: "Waiting for an answer", tone: "warn" };
 
     const toggle = (question, key) => {
       if (settled || busy) return;
+      if (quick) return send({ [question.id]: [key] });
       setPicks((current) => {
         const chosen = current[question.id] ?? [];
         const now = question.multi
@@ -1863,29 +2675,21 @@ export function cardMessage(React, runtime, ui, Markdown) {
       setPicks({});
     };
 
-    const send = () => {
-      if (busy || settled || !ready) return;
+    const send = (chosen = picks) => {
+      if (busy || settled || !choiceAnswer(card, chosen)) return;
       setBusy(true);
       setNote("");
-      // The click is the answer: settle it now, and unsay it only if it did not
-      // reach the session.
-      const now = new Date().toISOString();
-      setSaved({ at: now, picks });
-      Promise.resolve()
-        .then(() => runtime.choose(card.id, card, picks, storeKey))
-        .then(
-          (result) => {
-            setBusy(false);
-            if (result?.ok) return setSaved(result.saved ?? { at: now, picks });
-            setSaved(undefined);
-            setNote(result?.reason ?? "The answer did not reach the session.");
-          },
-          (error) => {
-            setBusy(false);
-            setSaved(undefined);
-            setNote(message(error));
-          },
-        );
+      runtime.answer(asked, card, chosen, storeKey, place).then(
+        (result) => {
+          setBusy(false);
+          if (result.ok) return setSaved(result.saved);
+          setNote(result.reason);
+        },
+        (error) => {
+          setBusy(false);
+          setNote(message(error));
+        },
+      );
     };
 
     const children = [
@@ -1900,7 +2704,7 @@ export function cardMessage(React, runtime, ui, Markdown) {
             padding: "var(--space-4) var(--space-4) 0",
           },
         },
-        "Causeway \u00b7 Choices",
+        "Question",
       ),
       h(
         "div",
@@ -1963,10 +2767,7 @@ export function cardMessage(React, runtime, ui, Markdown) {
               h(
                 "b",
                 { key: "picked", style: { fontWeight: 500 } },
-                question.options
-                  .filter((option) => (picks[question.id] ?? []).includes(option.key))
-                  .map((option) => option.label)
-                  .join(", "),
+                pickedLabels(question, shown),
               ),
             ),
           ),
@@ -2043,7 +2844,7 @@ export function cardMessage(React, runtime, ui, Markdown) {
       });
 
       const label = busy ? "Sending\u2026" : sendable.label;
-      const footer = [
+      const footer = quick ? [] : [
         ui?.Button
           ? h(
               ui.Button,
@@ -2052,7 +2853,7 @@ export function cardMessage(React, runtime, ui, Markdown) {
                 variant: "prominent",
                 size: "sm",
                 disabled: !ready || busy,
-                onClick: send,
+                onClick: () => send(),
                 "data-testid": "causeway-choice-send",
               },
               label,
@@ -2063,7 +2864,7 @@ export function cardMessage(React, runtime, ui, Markdown) {
                 key: "send",
                 type: "button",
                 disabled: !ready || busy || undefined,
-                onClick: send,
+                onClick: () => send(),
                 "data-testid": "causeway-choice-send",
                 style: {
                   ...PROMINENT,
@@ -2075,7 +2876,18 @@ export function cardMessage(React, runtime, ui, Markdown) {
               label,
             ),
       ];
-      if (ready)
+      if (quick)
+        footer.push(
+          h(
+            "span",
+            {
+              key: "ways",
+              style: { fontSize: "0.75rem", color: "var(--text-metadata)" },
+            },
+            busy ? "Sending\u2026" : "Everyone here sees the answer.",
+          ),
+        );
+      else if (ready)
         footer.push(
           h(
             "button",
@@ -2158,24 +2970,17 @@ export function cardMessage(React, runtime, ui, Markdown) {
     );
   }
 
-  function Card({ card, storeKey }) {
-    const [pressed, setPressed] = React.useState("");
-    const [note, setNote] = React.useState("");
+  function Card({ card, message: asked, place = "thread", answered }) {
     if (card.request) return h(Approval, { card });
-    if (card.questions?.length) return h(Choices, { card, storeKey });
-    const press = (action) => {
-      if (pressed) return;
-      setPressed(action.id);
-      setNote("");
-      const settle = (result) => {
-        setPressed("");
-        if (!result?.ok)
-          setNote(result?.reason ?? "The action did not reach the session.");
-      };
-      Promise.resolve()
-        .then(() => runtime.press(card.id, action.id, card))
-        .then(settle, (error) => settle({ ok: false, reason: message(error) }));
-    };
+    const question = asQuestion(card);
+    if (question)
+      return h(Choices, {
+        card: question,
+        storeKey: choiceKey(asked, question),
+        message: asked,
+        place,
+        answered,
+      });
     const children = [
       h(
         "div",
@@ -2196,64 +3001,6 @@ export function cardMessage(React, runtime, ui, Markdown) {
       ),
       ...card.rows.map((row, index) => ROW(row, index)),
     ];
-    if (card.buttons.length) {
-      children.push(
-        h(
-          "div",
-          {
-            key: "actions",
-            style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap" },
-          },
-          card.buttons.map((action) =>
-            ui?.Button
-              ? h(
-                  ui.Button,
-                  {
-                    key: action.id,
-                    variant: "subtle",
-                    size: "sm",
-                    disabled: !!pressed,
-                    loading: pressed === action.id,
-                    onClick: () => press(action),
-                  },
-                  action.label,
-                )
-              : h(
-                  "button",
-                  {
-                    key: action.id,
-                    type: "button",
-                    disabled: !!pressed || undefined,
-                    onClick: () => press(action),
-                  },
-                  action.label,
-                ),
-          ),
-        ),
-        h(
-          "p",
-          {
-            key: "ask",
-            style: { margin: 0, color: "var(--text-metadata)", fontSize: "0.8125rem" },
-          },
-          card.more.length
-            ? `Asks your Causeway session. ${card.more.length} more in the list below \u2014 approvals happen in Causeway.`
-            : "Asks your Causeway session \u2014 approvals happen in Causeway.",
-        ),
-      );
-    }
-    if (note)
-      children.push(
-        h(
-          "p",
-          {
-            key: "note",
-            role: "status",
-            style: { margin: 0, color: "var(--text-metadata)", fontSize: "0.8125rem" },
-          },
-          note,
-        ),
-      );
     return h(
       "div",
       {
@@ -2271,7 +3018,27 @@ export function cardMessage(React, runtime, ui, Markdown) {
 
   return function CausewayCard({ message }) {
     const content = String(message?.content ?? "");
-    const drawn = React.useMemo(() => drawnSegments(parseCards(content)), [content]);
+    const data = message?.messageData;
+    const asked = React.useMemo(() => questionIn({ messageData: data }), [data]);
+    const drawn = React.useMemo(
+      () => (asked ? [] : drawnSegments(parseCards(content))),
+      [content, asked],
+    );
+    if (asked) {
+      const above = proseOf(content, asked);
+      return h(
+        "div",
+        { style: { display: "grid", gap: "var(--space-2)" } },
+        above ? prose(above, "text") : null,
+        h(Card, {
+          key: "card",
+          card: asked.card,
+          message,
+          place: asked.place,
+          answered: asked.answered,
+        }),
+      );
+    }
     if (!drawn.some((segment) => segment.kind === "card"))
       return h("p", { style: { margin: 0, whiteSpace: "pre-wrap" } }, content);
     return h(
@@ -2282,9 +3049,30 @@ export function cardMessage(React, runtime, ui, Markdown) {
           ? h(Card, {
               key: `card-${index}`,
               card: segment.card,
-              storeKey: choiceKey(message, segment.card),
+              message,
             })
           : prose(segment.text, `text-${index}`),
+      ),
+    );
+  };
+}
+
+/** The sidebar card that lists questions waiting for this person. */
+export function waitingCard(React, waiting) {
+  const h = React.createElement;
+  return function WaitingQuestions({ Row }) {
+    const rows = React.useSyncExternalStore(waiting.subscribe, waiting.snapshot);
+    if (!rows.length)
+      return h(
+        "p",
+        { style: { margin: 0, color: "var(--text-metadata)", fontSize: "0.8125rem" } },
+        "Nothing is waiting for you.",
+      );
+    return h(
+      React.Fragment,
+      null,
+      rows.map((row) =>
+        h(Row, { key: row.id, label: row.title, destination: waiting.target(row) }),
       ),
     );
   };
@@ -2459,22 +3247,59 @@ function views(React, ui, projects) {
 
 export function apply(ctx) {
   const { agents, host } = ctx;
-  // Only the desktop app can start `causeway-acp`.
-  if (!host.spawn || !host.resolveDirectory) return;
+  const service = (name) => ctx.reflect?.get?.(name);
   const runtime = new Runtime(host, agents.harness, globalThis.localStorage);
   ctx.effect(() => () => runtime.dispose());
-  const ui = ctx.reflect?.get?.("ui");
-  runtime.notices = ctx.reflect?.get?.("notices");
+  const ui = service("ui");
+  runtime.notices = service("notices");
+  runtime.relay = service("relay");
+  // Read rather than injected: a host without one of these must still get agents, and
+  // one with it gets the cards, the waiting list or the count. All of it is drawing and
+  // reading, so it runs where `causeway-acp` cannot.
+  const conversation = service("conversation");
+  if (conversation?.registerMessage)
+    conversation.registerMessage({
+      id: "causeway-card",
+      title: "Causeway card",
+      matches: (message) =>
+        !!questionIn(message) || parseCards(message?.content).cards.length > 0,
+      component: cardMessage(ctx.react, runtime, ui, conversation.ui?.Markdown),
+    });
+  if (runtime.relay?.subscribe) {
+    const waiting = new Waiting(runtime.relay, (card, key) => runtime.choiceSaved(card, key));
+    runtime.onAnswer = () => waiting.refresh();
+    ctx.effect(() => () => waiting.dispose());
+    service("sidebarSections")?.registerCard?.({
+      id: "causeway-questions",
+      title: "Waiting for you",
+      component: waitingCard(ctx.react, waiting),
+    });
+    service("notifications")?.dockBadge?.({
+      id: "causeway-questions",
+      count: waiting.count,
+      subscribe: waiting.subscribe,
+    });
+  }
+  // Only the desktop app can start `causeway-acp`.
+  if (!host.spawn || !host.resolveDirectory) return;
+  runtime.questions = new Questions(
+    agents,
+    globalThis.localStorage,
+    runtime.relay,
+    (item) => runtime.typedAnswer(item),
+  );
+  ctx.effect(() => () => runtime.questions.dispose());
+  agents.addTool?.(askTool(runtime.questions));
   // Optional: read rather than injected, so an app without the workspaces
   // service keeps running agents and simply files nothing.
-  const workspaces = ctx.reflect?.get?.("workspaces");
+  const workspaces = service("workspaces");
   if (workspaces?.ensure && workspaces?.file) {
     const filer = new OutcomeFiler(
       host,
       workspaces,
       () => agents.snapshot?.()?.agents ?? [],
       globalThis.localStorage,
-      ctx.relay ?? ctx.reflect?.get?.("relay"),
+      runtime.relay,
       runtime.notices,
     );
     ctx.effect(() => () => filer.dispose());
@@ -2490,16 +3315,6 @@ export function apply(ctx) {
     }
   }
   const { Create, Settings } = views(ctx.react, ui, projectLister(host));
-  // Read rather than injected: a host without `conversation` must still get
-  // agents, and one with it gets the cards.
-  const conversation = ctx.conversation ?? ctx.reflect?.get?.("conversation");
-  if (conversation?.registerMessage)
-    conversation.registerMessage({
-      id: "causeway-card",
-      title: "Causeway card",
-      matches: (message) => parseCards(message?.content).cards.length > 0,
-      component: cardMessage(ctx.react, runtime, ui, conversation.ui?.Markdown),
-    });
   agents.register({
     id: TYPE_ID,
     title: "Causeway",
