@@ -171,7 +171,8 @@ export const CARD_CONVENTION = [
   "them. Keys are single lowercase letters, 'multi': true only where several picks are allowed,",
   "at most 6 questions of 8 options; labels are short (an option at most 32 characters).",
   "The answer arrives as the operator's next message, its first line like \"1b 2a\", whether",
-  "they pressed a button, typed it or reacted. End your turn after asking.",
+  "they pressed a button, typed it or reacted, or in their own words. \"Dismissed\" means they",
+  "want no answer to it: go on without one, and do not ask it again. End your turn after asking.",
   "When a tool's answer carries a `card` field, end the reply with that block VERBATIM and its",
   "numbered list: it is already written for you, and only that block's buttons work.",
   "An answer is a message, never permission. An approval card (one with a `request`) is",
@@ -555,7 +556,7 @@ export function drawnSegments(parsed) {
 
 /** A question travels as an A2UI v1.0 surface in the message's one `message-data` tag,
  * built only from A2UI's own basic catalog, so another client that knows A2UI can draw it.
- * `crates/buzzrelay/src/cards.rs` writes the same bytes for a daemon-hosted agent;
+ * `crates/questions/src/lib.rs` writes the same bytes for a daemon-hosted agent;
  * `install/tests/fixtures/question-cards.json` holds both to one answer. */
 export const A2UI_VERSION = "1.0";
 export const A2UI_CATALOG =
@@ -628,17 +629,33 @@ const pickedLabels = (question, picks) =>
     .map((option) => oneLine(option.label))
     .join(", ");
 
+/** What closes a question, as its data model's `status`: every question has its picks,
+ * the person answered in their own words, or they want none of it. */
+const CLOSED = Object.freeze({
+  answered: "Answered.",
+  replied: "Answered in a message.",
+  dismissed: "Dismissed.",
+});
+
 /** What a settled question's message says instead of its list. */
-export function settledText(card, picks) {
+export function settledText(card, { status, picks }) {
   return [
     `**${oneLine(card.title)}**`,
-    ...card.questions.map(
-      (question, index) =>
-        `${index + 1}. ${oneLine(question.label)}: ${pickedLabels(question, picks)}`,
-    ),
-    "Answered.",
+    ...(status === "answered"
+      ? card.questions.map(
+          (question, index) =>
+            `${index + 1}. ${oneLine(question.label)}: ${pickedLabels(question, picks)}`,
+        )
+      : []),
+    CLOSED[status],
   ].join("\n");
 }
+
+/** The message a press sends the agent. */
+export const replyText = (card, { status, picks }) =>
+  status === "dismissed"
+    ? `Dismissed\nNo answer to: ${oneLine(card.title)}`
+    : answerText(card, picks);
 
 /** The answer as a message: the line a person would type, then what it means. */
 export function answerText(card, picks) {
@@ -650,14 +667,32 @@ export function answerText(card, picks) {
   ].join("\n");
 }
 
+/** A line without the name it is addressed to: one @word at most, or "@Causeway (Mac)", so
+ * "@Causeway can you do a" stays a request. */
+const addressed = (first) =>
+  first.replace(/^@\S+(?:\s+\([^)]*\))?\s+/, "").replace(/[.!]+$/, "").trim().toLowerCase();
+
+/** What a person's message does to an open question, as `{ status, picks }`, or undefined
+ * when it leaves it open: a question back ("what does b mean?") or a command is no answer.
+ * Whether the message was for the agent that asked is the caller's to know, and "replied"
+ * needs it to be. */
+export function replyIn(card, text) {
+  const picks = answerIn(card, text);
+  if (picks) return { status: "answered", picks };
+  const said = String(text ?? "").trim();
+  if (!said) return undefined;
+  if (/^dismiss(ed)?$/.test(addressed(said.split("\n")[0].trim())))
+    return { status: "dismissed", picks: {} };
+  return /^\/|[?\uFF1F]$/.test(said) ? undefined : { status: "replied", picks: {} };
+}
+
 /** The picks a typed answer makes, or undefined when it does not answer the whole card.
  * Reads the first line only, after any leading @names: "1b 2a", and for a quick question
  * also "b", "2" as its emoji is numbered, or the option's own words. */
 export function answerIn(card, text) {
   const first = String(text ?? "").trim().split("\n")[0].trim();
   if (isQuick(card)) {
-    // After one @word at most, or "@Causeway (Mac)": "@Causeway can you do a" is a request.
-    const said = first.replace(/^@\S+(?:\s+\([^)]*\))?\s+/, "").replace(/[.!]+$/, "").trim().toLowerCase();
+    const said = addressed(first);
     const { options } = card.questions[0];
     const option =
       options.find(({ key, label }) => key === said || oneLine(label).toLowerCase() === said) ??
@@ -703,6 +738,7 @@ export function surfaceOf(card, state = {}) {
         ...card.rows.map((_, index) => `row-${index}`),
         ...card.questions.map((question) => `q-${question.id}`),
         "send",
+        "dismiss",
       ],
     },
     { id: "title", component: "Text", text: card.title },
@@ -734,6 +770,13 @@ export function surfaceOf(card, state = {}) {
       action: { event: { name: "answer", context: { answers: { "@path": "/answers" } } } },
     },
     { id: "send-label", component: "Text", text: "Send" },
+    {
+      id: "dismiss",
+      component: "Button",
+      child: "dismiss-label",
+      action: { event: { name: "dismiss", context: {} } },
+    },
+    { id: "dismiss-label", component: "Text", text: "Dismiss" },
   ];
   const surfaceId = card.id;
   return {
@@ -819,13 +862,16 @@ export function questionIn(message) {
   }
   const card = cardFrom(value, surfaceId);
   if (!card?.questions.length) return undefined;
-  const picks = prunePicks(card, state.answers);
-  const answered = state.status === "answered" && !!choiceAnswer(card, picks);
+  const { status } = state;
+  const picks = status === "answered" ? prunePicks(card, state.answers) : {};
+  const closed =
+    status === "answered" ? !!choiceAnswer(card, picks) : Object.hasOwn(CLOSED, String(status));
   return {
     card,
     place: state.place === "channel" ? "channel" : "thread",
-    answered: answered
+    answered: closed
       ? {
+          status,
           picks,
           by: typeof state.by === "string" ? state.by : "",
           at: typeof state.at === "string" ? state.at : "",
@@ -835,12 +881,12 @@ export function questionIn(message) {
   };
 }
 
-/** The question message `id` this message answers by its signed action, if any. */
+/** The question message `id` this message answers or dismisses by its signed action, if any. */
 export function answersQuestion(tags) {
   const data = (tags ?? []).filter(([name]) => name === "message-data");
   if (data.length !== 1) return undefined;
   const action = dataOf({ messageData: data[0][1] })?.a2ui?.action;
-  const question = action?.name === "answer" ? action.context?.question : undefined;
+  const question = ["answer", "dismiss"].includes(action?.name) ? action.context?.question : undefined;
   return typeof question === "string" ? question : undefined;
 }
 
@@ -868,7 +914,7 @@ export function published(text, state) {
 export function proseOf(content, asked) {
   const text = String(content ?? "");
   const drawn = asked.answered
-    ? settledText(asked.card, asked.answered.picks)
+    ? settledText(asked.card, asked.answered)
     : questionText(asked.card);
   return text.endsWith(drawn) ? text.slice(0, -drawn.length).trim() : text;
 }
@@ -1012,51 +1058,56 @@ export class Questions {
       .flatMap((event) => {
         if (event.kind === 7) {
           const picks = answerOf(item.card, event.content);
-          return picks ? [{ picks, event, via: "reaction" }] : [];
+          return picks ? [{ status: "answered", picks, event, via: "reaction" }] : [];
         }
         const names = answersQuestion(event.tags);
         if (names ? names !== item.id : !this.inPlace(item, event)) return [];
         if (!names && event.created_at >= (item.until ?? Infinity)) return [];
-        const picks = answerIn(item.card, event.content);
-        return picks ? [{ picks, event, via: "message" }] : [];
+        const reply = replyIn(item.card, event.content);
+        // Words are an answer only when they were said to the agent, not to someone beside it.
+        if (!reply || (reply.status === "replied" && !this.heard(item, event))) return [];
+        return [{ ...reply, event, via: "message" }];
       });
     const [first] = answers;
     if (first) return this.accept(item, first);
     const typed = await this.typed?.(item).catch(() => undefined);
-    if (typed) return this.settle(item, typed.picks, { by: item.owner, at: typed.at, via: "causeway" });
+    if (typed) return this.settle(item, typed, { by: item.owner, at: typed.at, via: "causeway" });
   }
 
-  async accept(item, { picks, event, via }) {
-    // Buzz starts a turn for a message that names the agent, and for any in a DM with it.
-    // It starts none for a reaction, or for a bare "1b" in a thread: tell the agent then.
-    const heard =
-      via === "message" &&
-      (event.tags.some(([name, value]) => name === "p" && value === item.pubkey) ||
-        this.isDirect(item.channel));
-    if (!heard && !item.told) {
+  /** Buzz starts a turn for a message that names the agent, and for any in a DM with it. */
+  heard(item, event) {
+    return (
+      event.tags.some(([name, value]) => name === "p" && value === item.pubkey) ||
+      this.isDirect(item.channel)
+    );
+  }
+
+  async accept(item, { status, picks, event, via }) {
+    // No turn starts for a reaction, or for a bare "1b" in a thread: tell the agent then.
+    if (!(via === "message" && this.heard(item, event)) && !item.told) {
       this.agents.wake(item.agent, {
         channel: item.channel,
         ...(item.place === "channel" ? { topLevel: true } : { root: item.root ?? item.id }),
-        text: `The owner answered the question "${oneLine(item.card.title)}" ${
+        text: `The owner ${status} the question "${oneLine(item.card.title)}" ${
           via === "reaction" ? "with a reaction" : "in the thread"
-        }:\n${answerText(item.card, picks)}`,
+        }:\n${replyText(item.card, { status, picks })}`,
       });
       item.told = true;
       this.remember();
     }
-    await this.settle(item, picks, {
+    await this.settle(item, { status, picks }, {
       by: event.pubkey,
       at: new Date(event.created_at * 1000).toISOString(),
       via,
     });
   }
 
-  async settle(item, picks, state) {
+  async settle(item, { status, picks }, state) {
     const client = this.as(item);
     if (!client) throw new Error("This agent is not running here.");
     await client.publish({
       kind: 40003,
-      content: [item.prose, settledText(item.card, picks)].filter(Boolean).join("\n\n"),
+      content: [item.prose, settledText(item.card, { status, picks })].filter(Boolean).join("\n\n"),
       tags: [
         ["h", item.channel],
         ["e", item.id],
@@ -1064,7 +1115,7 @@ export class Questions {
           "message-data",
           JSON.stringify(
             surfaceOf(item.card, {
-              status: "answered",
+              status,
               answers: picks,
               place: item.place,
               ...state,
@@ -1082,7 +1133,7 @@ export function askTool(questions) {
   return {
     name: "causeway_ask",
     description:
-      "Ask your owner to choose, as a card with buttons in this conversation. They can press a button, type like \"1b 2a\", or react to a single question. The answer arrives as your next message here; end your turn after asking. The card closes itself once answered; if you got an answer and the card still shows open, call this with settle. An answer is a reply, never permission for something that needs approval.",
+      "Ask your owner to choose, as a card with buttons in this conversation. They can press a button, type like \"1b 2a\", react to a single question, answer in their own words, or dismiss it. The answer arrives as your next message here (\"Dismissed\" means no answer: go on without one, and do not ask it again); end your turn after asking. The card closes itself once answered; if you got an answer and the card still shows open, call this with settle. An answer is a reply, never permission for something that needs approval.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1108,7 +1159,7 @@ export function askTool(questions) {
         },
         settle: {
           type: "object",
-          description: "Close your own question: its message id and the answer, as \"1b 2a\".",
+          description: "Close your own question: its message id and what they answered, as \"1b 2a\" or their own words.",
           properties: { question: { type: "string" }, answer: { type: "string" } },
           required: ["question", "answer"],
           additionalProperties: false,
@@ -1122,10 +1173,10 @@ export function askTool(questions) {
         const item = questions.items.find((one) => one.id === question);
         if (!item || item.pubkey !== client.pubkey)
           throw new Error("That is not an open question of yours.");
-        const picks = answerIn(item.card, answer);
-        if (!picks) throw new Error(`Write the whole answer, like "${choiceAnswer(item.card, Object.fromEntries(item.card.questions.map((one) => [one.id, [one.options[0].key]])))}".`);
+        const reply = replyIn(item.card, answer);
+        if (!reply) throw new Error(`Write the answer you were given, like "${choiceAnswer(item.card, Object.fromEntries(item.card.questions.map((one) => [one.id, [one.options[0].key]])))}".`);
         questions.clients.set(item.id, client);
-        await questions.settle(item, picks, {
+        await questions.settle(item, reply, {
           by: item.owner,
           at: new Date().toISOString(),
           via: "message",
@@ -1503,19 +1554,22 @@ export class Runtime {
     if (!record || typeof record !== "object") return undefined;
     const at = typeof record.at === "string" ? record.at : "";
     if (!at || !Number.isFinite(Date.parse(at))) return undefined;
+    if (record.dismissed === true) return { at, picks: {}, dismissed: true };
     const picks = prunePicks(card, record.picks);
     return choiceAnswer(card, picks) ? { at, picks } : undefined;
   }
 
-  /** Remembers this card's answer. Re-inserted so the cap drops the oldest answer,
+  /** Remembers this card's answer, or without picks that it was dismissed. Re-inserted so the cap drops the oldest answer,
    * and a full store only means the card asks again after a restart. */
   saveChoice(card, picks, key) {
     const at = new Date().toISOString();
-    const kept = prunePicks(card, picks);
+    const saved = picks
+      ? { at, picks: prunePicks(card, picks) }
+      : { at, picks: {}, dismissed: true };
     const store = this.choiceStore();
     const id = key ?? card.id;
     delete store[id];
-    store[id] = { at, picks: kept };
+    store[id] = saved;
     const ids = Object.keys(store);
     for (const id of ids.slice(0, Math.max(0, ids.length - CHOICE_CAP)))
       delete store[id];
@@ -1524,7 +1578,7 @@ export class Runtime {
     } catch {
       // A full store only means the card asks again after a restart.
     }
-    return { at, picks: kept };
+    return saved;
   }
 
   /** The agent's `causeway-acp`, started on first use in `project`, and
@@ -1779,17 +1833,18 @@ export class Runtime {
       since: item.at,
     });
     for (const { text, at } of Array.isArray(answers) ? answers : []) {
-      const picks = at < (item.until ?? Infinity) && answerIn(item.card, text);
-      if (picks) return { picks, at: new Date(at * 1000).toISOString() };
+      const reply = at < (item.until ?? Infinity) && replyIn(item.card, text);
+      // Other words typed there need not be about a question asked here.
+      if (reply && reply.status !== "replied") return { ...reply, at: new Date(at * 1000).toISOString() };
     }
     return undefined;
   }
 
-  /** Answers a question as the person at this app: a signed message beside the question,
+  /** Answers a question as the person at this app, or without picks dismisses it: a signed message beside the question,
    * which everyone in the conversation sees and the asking agent is named in. Its first
    * line is what they would have typed, so an agent needs nothing special to read it. */
   async answer(message, card, picks, key, place = "thread") {
-    const text = choiceAnswer(card, picks);
+    const text = picks ? choiceAnswer(card, picks) : "Dismiss";
     if (!text) return { ok: false, reason: "Answer every question first." };
     const done = this.choiceSaved(card, key);
     if (done) return { ok: true, saved: done };
@@ -1802,10 +1857,11 @@ export class Runtime {
       };
     const root = message.threadRootId;
     const picked = prunePicks(card, picks);
+    const status = picks ? "answered" : "dismissed";
     try {
       outbox.send({
         kind: 9,
-        content: answerText(card, picked),
+        content: replyText(card, { status, picks: picked }),
         tags: [
           ["h", message.channelId],
           // A question asked at the top of a DM is answered there: a thread under it
@@ -1825,9 +1881,9 @@ export class Runtime {
               a2ui: {
                 version: A2UI_VERSION,
                 action: {
-                  name: "answer",
+                  name: picks ? "answer" : "dismiss",
                   surfaceId: card.id,
-                  sourceComponentId: "send",
+                  sourceComponentId: picks ? "send" : "dismiss",
                   timestamp: new Date().toISOString(),
                   context: { question: message.id, answers: picked },
                 },
@@ -1839,7 +1895,7 @@ export class Runtime {
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : String(error) };
     }
-    const saved = this.saveChoice(card, picked, key);
+    const saved = this.saveChoice(card, picks && picked, key);
     this.onAnswer();
     return { ok: true, saved };
   }
@@ -2737,13 +2793,19 @@ export function cardMessage(React, runtime, ui, Markdown, codeBlocks) {
     ).length;
     const settledAt = settled ? clock(answered?.at || saved?.at) : "";
     const when = settledAt ? ` \u00b7 ${settledAt}` : "";
+    const did =
+      answered?.status === "dismissed"
+        ? "Dismissed"
+        : answered?.status === "replied"
+          ? "Answered in a message"
+          : "Answered";
     const pill = answered
       ? {
-          text: `${mine ? "Answered by you" : "Answered"}${answered.via === "causeway" ? " in Causeway" : ""}${when}`,
+          text: `${did}${mine ? " by you" : ""}${answered.via === "causeway" ? " in Causeway" : ""}${when}`,
           tone: "plain",
         }
       : settled
-        ? { text: `Submitted${when}`, tone: "plain" }
+        ? { text: `${saved.dismissed ? "Dismissed" : "Submitted"}${when}`, tone: "plain" }
         : { text: "Waiting for an answer", tone: "warn" };
 
     const toggle = (question, key) => {
@@ -2771,8 +2833,9 @@ export function cardMessage(React, runtime, ui, Markdown, codeBlocks) {
       setPicks({});
     };
 
+    // Without picks it dismisses the card.
     const send = (chosen = picks) => {
-      if (busy || settled || !choiceAnswer(card, chosen)) return;
+      if (busy || settled || (chosen && !choiceAnswer(card, chosen))) return;
       setBusy(true);
       setNote("");
       runtime.answer(asked, card, chosen, storeKey, place).then(
@@ -2840,7 +2903,10 @@ export function cardMessage(React, runtime, ui, Markdown, codeBlocks) {
       ),
     ];
 
-    if (settled) {
+    const none = answered ? answered.status !== "answered" : !!saved?.dismissed;
+    if (none)
+      children.push(h("div", { key: "answers", style: { height: "var(--space-4)" } }));
+    else if (settled) {
       children.push(
         h(
           "div",
@@ -3004,7 +3070,6 @@ export function cardMessage(React, runtime, ui, Markdown, codeBlocks) {
             {
               key: "open",
               style: {
-                marginLeft: "auto",
                 fontSize: "0.75rem",
                 color: "var(--text-metadata)",
               },
@@ -3012,6 +3077,20 @@ export function cardMessage(React, runtime, ui, Markdown, codeBlocks) {
             `Answer ${open} to send`,
           ),
         );
+      footer.push(
+        h(
+          "button",
+          {
+            key: "dismiss",
+            type: "button",
+            disabled: busy || undefined,
+            onClick: () => send(null),
+            "data-testid": "causeway-choice-dismiss",
+            style: { ...QUIET, borderColor: "transparent", font: "inherit", marginLeft: "auto" },
+          },
+          "Dismiss",
+        ),
+      );
       children.push(
         h(
           "div",
