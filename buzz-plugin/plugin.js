@@ -652,15 +652,16 @@ export function answerText(card, picks) {
 
 /** The picks a typed answer makes, or undefined when it does not answer the whole card.
  * Reads the first line only, after any leading @names: "1b 2a", and for a quick question
- * also "b" or the option's own words. */
+ * also "b", "2" as its emoji is numbered, or the option's own words. */
 export function answerIn(card, text) {
   const first = String(text ?? "").trim().split("\n")[0].trim();
   if (isQuick(card)) {
-    // After one @word at most: "@Causeway can you do a" is a request, not an answer.
-    const said = first.replace(/^@\S+\s+/, "").replace(/[.!]+$/, "").trim().toLowerCase();
-    const option = card.questions[0].options.find(
-      ({ key, label }) => key === said || oneLine(label).toLowerCase() === said,
-    );
+    // After one @word at most, or "@Causeway (Mac)": "@Causeway can you do a" is a request.
+    const said = first.replace(/^@\S+(?:\s+\([^)]*\))?\s+/, "").replace(/[.!]+$/, "").trim().toLowerCase();
+    const { options } = card.questions[0];
+    const option =
+      options.find(({ key, label }) => key === said || oneLine(label).toLowerCase() === said) ??
+      options.find((_, index) => String(index + 1) === said);
     if (option) return { [card.questions[0].id]: [option.key] };
   }
   const match = first.match(
