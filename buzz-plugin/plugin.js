@@ -110,16 +110,17 @@ export const CARD_LANG = "causeway-card";
  * body count, is not a card: it renders as the text it was written as. */
 export const CARD_LIMITS = Object.freeze({
   body: 4000,
-  title: 120,
+  title: 200,
   rows: 12,
   label: 48,
   value: 240,
   actions: 6,
   actionLabel: 32,
   /** A choices card: one row per numbered question, a lettered option per row. */
-  questions: 6,
+  questions: 10,
   options: 8,
-  optionLabel: 32,
+  questionLabel: 200,
+  optionLabel: 160,
   /** A button's link: a full deep link, and never longer than this. */
   link: 400,
   /** Buttons drawn under the card; the rest stay in the reply's list. */
@@ -162,14 +163,14 @@ const APPROVAL_POLL_MS = 5000;
 /** Sent with a session's first prompt, so a Buzz-hosted session can draw a
  * card with no configuration. Once: the session keeps it. */
 export const CARD_CONVENTION = [
-  "A reply here may carry one card, which Buzz draws under it as a titled box with buttons.",
-  "When the operator has to choose, end the reply with one fenced block whose info string is",
+  "Whenever the operator has to choose, ask with a card, which Buzz draws under your reply as a",
+  "titled box with buttons: end the reply with one fenced block whose info string is",
   "causeway-card and whose body is JSON:",
   '{"title": "Ship it?", "rows": [{"label": "Rollback", "value": "sha 4f2c1a9"}], "questions": [{"id": "when", "label": "When", "options": [{"key": "a", "label": "Deploy now"}, {"key": "b", "label": "After the e2e run"}]}, {"id": "note", "label": "Release note in", "multi": true, "options": [{"key": "a", "label": "#launch"}, {"key": "b", "label": "#support"}]}]}',
   "Write no numbered list of your own: the same questions are added as text for people whose",
   "app cannot draw the card. title and questions are required, rows are optional facts above",
   "them. Keys are single lowercase letters, 'multi': true only where several picks are allowed,",
-  "at most 6 questions of 8 options; labels are short (an option at most 32 characters).",
+  "at most 10 questions of 8 options; keep options short (160 characters at most).",
   "The answer arrives as the operator's next message, its first line like \"1b 2a\", whether",
   "they pressed a button, typed it or reacted, or in their own words. \"Dismissed\" means they",
   "want no answer to it: go on without one, and do not ask it again. End your turn after asking.",
@@ -303,7 +304,7 @@ function cardFrom(value, id) {
     if (typeof question.id !== "string" || !ACTION_ID.test(question.id))
       return undefined;
     if (questions.some((seen) => seen.id === question.id)) return undefined;
-    const label = display(question.label, CARD_LIMITS.label);
+    const label = display(question.label, CARD_LIMITS.questionLabel);
     if (!label) return undefined;
     if (!blank(question.multi) && typeof question.multi !== "boolean")
       return undefined;
@@ -890,18 +891,191 @@ export function answersQuestion(tags) {
   return typeof question === "string" ? question : undefined;
 }
 
+/* A question an agent wrote as a list ("1. Ship it? / a. Now / b. Later") instead of a card:
+ * the same rule as `crates/questions/src/listed.rs`, which says why, held to one fixture. */
+
+const ITEM = /^\s*(?:\*\*)?(\d{1,2})[.)](?:\*\*)?\s+(\S.*)$/;
+const CHOICE = /^\s*(?:[-*] \s*)?(?:\*\*)?\d{0,2}([a-z])[.)](?:\*\*)?\s+(\S.*)$/;
+const LETTERS = "abcdefgh";
+/** Words in a question's line that allow several picks. */
+const SEVERAL = /\(any|pick any|choose any|select any|all that apply|one or more/i;
+
+/** Words as a card shows them: no emphasis marks and no closing full stop. */
+const clean = (text) =>
+  oneLine(text.replaceAll("**", "").replaceAll("`", "")).replace(/([^.]|^)\.$/, "$1");
+
+/** `[words](address)` as its words. */
+const unlinked = (text) => text.replace(/\[([^\][]*)\]\([^)]*\)/g, "$1");
+
+/** `text` within `max`, cut after a word. */
+function clip(text, max) {
+  if (text.length <= max) return text;
+  let cut = "";
+  for (const c of text) {
+    if (cut.length + c.length >= max) break;
+    cut += c;
+  }
+  const end = cut.lastIndexOf(" ");
+  return `${end < 0 ? cut : cut.slice(0, end)}\u2026`;
+}
+
+/** An option's first sentence, for a button under the list that says the rest. */
+const firstSentence = (text) =>
+  clip(clean(unlinked(text)).split(". ")[0], CARD_LIMITS.optionLabel);
+
+/** The words that ask, when the line they end is long: its last sentence. */
+function lastSentence(text) {
+  const said = clean(unlinked(text));
+  if (said.length <= CARD_LIMITS.questionLabel) return said;
+  return clip(said.split(". ").at(-1), CARD_LIMITS.questionLabel);
+}
+
+/** Options on the question's own line: "When: a) Now b) Later". */
+function inlineOptions(text) {
+  const cuts = [];
+  let from = 0;
+  for (const key of LETTERS) {
+    const at = text.indexOf(` ${key}) `, from);
+    if (at < 0) break;
+    cuts.push(at);
+    from = at + 3;
+  }
+  if (cuts.length < 2) return undefined;
+  return {
+    label: text.slice(0, cuts[0]),
+    // "a) Now, or b) Later"
+    options: cuts.map((at, index) =>
+      text.slice(at + 4, cuts[index + 1]).replace(/(?: or| and)?\s*$/, "").replace(/[\s,;]+$/, ""),
+    ),
+  };
+}
+
+/** One question from line `at`, whose words are `label`; `end` is the line after it. */
+function listedQuestion(lines, code, at, label) {
+  const inline = inlineOptions(label);
+  if (inline) return { ...inline, end: at + 1 };
+  const asked = { label, options: [], end: at + 1 };
+  let gap = false;
+  for (let next = at + 1; next < lines.length && !code[next]; next++) {
+    const line = lines[next];
+    const choice = line.match(CHOICE);
+    if (!line.trim()) gap = true;
+    else if (choice && choice[1] === LETTERS[asked.options.length]) {
+      asked.options.push(choice[2]);
+      gap = false;
+      asked.end = next + 1;
+    } else if (!gap && /^[ \t]/.test(line) && !ITEM.test(line)) {
+      // The rest of a wrapped line.
+      if (asked.options.length) asked.options[asked.options.length - 1] += ` ${line}`;
+      else asked.label += ` ${line}`;
+      asked.end = next + 1;
+    } else break;
+  }
+  return asked.options.length >= 2 ? asked : undefined;
+}
+
+/** The one list in `text` that asks something, as `{ before, card, after }`, or undefined. */
+export function listed(text) {
+  const lines = String(text ?? "").split("\n");
+  if (lines.some((line) => OPEN.test(line))) return undefined;
+  let inside = false;
+  const code = lines.map((line) => {
+    const mark = /^\s*(```|~~~)/.test(line);
+    if (mark) inside = !inside;
+    return inside || mark;
+  });
+  let start = -1;
+  let end = -1;
+  const asked = [];
+  for (let at = 0; at < lines.length && start < 0; at++) {
+    if (code[at]) continue;
+    const item = lines[at].match(ITEM);
+    if (item ? Number(item[1]) !== 1 : !lines[at].trim() || CHOICE.test(lines[at]))
+      continue;
+    const first = listedQuestion(lines, code, at, item ? item[2] : lines[at]);
+    if (!first) continue;
+    asked.push(first);
+    start = at;
+    end = first.end;
+    while (item) {
+      let next = end;
+      while (next < lines.length && !lines[next].trim()) next++;
+      const more = lines[next]?.match(ITEM);
+      if (!more || Number(more[1]) !== asked.length + 1) break;
+      // A list where only some questions have options cannot all be answered by a card.
+      const one = listedQuestion(lines, code, next, more[2]);
+      if (!one) return undefined;
+      asked.push(one);
+      end = one.end;
+    }
+  }
+  if (start < 0) return undefined;
+  const source = lines.slice(start, end).join("\n");
+  const asks =
+    asked.some(
+      (one) =>
+        clean(one.label).endsWith("?") ||
+        one.options.some((option) => /\((?:recommended|my pick)\)/i.test(option)),
+    ) || lines.slice(start, end).some((line) => /^\s*1a/.test(line));
+  // The line that says how to reply is the card's to say.
+  const rest = lines.map((line, at) => ({ line, code: code[at] }));
+  const after = rest.slice(end);
+  const how = after.findIndex(({ line }) => line.trim());
+  const told = how >= 0 && /^reply .*\d[a-h]/i.test(after[how].line.trim());
+  if (told) after.splice(how, 1);
+  // Options left over belong to another list, or to one longer than a card holds.
+  const left = [...rest.slice(0, start), ...after].some((one) => !one.code && CHOICE.test(one.line));
+  if (!(asks || told) || left || source.length > CARD_LIMITS.body) return undefined;
+  const tooLong = (words, max) => words.includes("](") || clean(words).length > max;
+  const keep = asked.some(
+    (one) =>
+      tooLong(one.label, CARD_LIMITS.questionLabel) ||
+      one.options.some((option) => tooLong(option, CARD_LIMITS.optionLabel)),
+  );
+  const questions = asked.map((one, index) => ({
+    id: `q${index + 1}`,
+    label: lastSentence(one.label).replace(/(?: \(any\))+$/, "").replace(/:+$/, ""),
+    multi: SEVERAL.test(one.label),
+    options: one.options.map((option, at) => ({
+      key: LETTERS[at],
+      label: keep ? firstSentence(option) : clean(option),
+    })),
+  }));
+  let title = `${questions.length} questions`;
+  // One question is the card's title, so it is not said twice.
+  if (questions.length === 1) {
+    title = questions[0].label;
+    questions[0].label = "Choose";
+  }
+  const card = cardFrom({ title, questions }, cardIdFor(source));
+  if (!card) return undefined;
+  return {
+    // A list that says more than its buttons can (a link, a paragraph) stays above the card.
+    before: lines.slice(0, keep ? end : start).join("\n"),
+    card,
+    after: after.map(({ line }) => line).join("\n"),
+  };
+}
+
 /** A reply that asks something, as it is published: text anyone can read, and the
  * question beside it. Undefined when it asks nothing, carries an approval, or holds more
- * than one card: those go out as they were written. */
+ * than one card: those go out as they were written. A question written as a list is asked
+ * the same way. */
 export function published(text, state) {
   const { segments, cards } = parseCards(text);
-  if (cards.length !== 1) return undefined;
-  const card = asQuestion(cards[0]);
+  if (cards.length > 1) return undefined;
+  const list = cards.length ? undefined : listed(text);
+  const card = list ? list.card : asQuestion(cards[0]);
   if (!card) return undefined;
   const at = segments.findIndex((segment) => segment.kind === "card");
-  const after = segments[at + 1]?.text ?? "";
-  const listed = isFallbackList(cards[0], after) ? "" : after.trim();
-  const prose = [(segments[at - 1]?.text ?? "").trim(), listed].filter(Boolean).join("\n\n");
+  const after = list ? list.after : (segments[at + 1]?.text ?? "");
+  const prose = [
+    list ? list.before : (segments[at - 1]?.text ?? ""),
+    !list && isFallbackList(cards[0], after) ? "" : after,
+  ]
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join("\n\n");
   return {
     card,
     prose,
@@ -1145,7 +1319,7 @@ export function askTool(questions) {
           items: {
             type: "object",
             properties: {
-              label: { type: "string", description: `At most ${CARD_LIMITS.label} characters.` },
+              label: { type: "string", description: `At most ${CARD_LIMITS.questionLabel} characters.` },
               options: {
                 type: "array",
                 items: { type: "string" },
@@ -1905,6 +2079,8 @@ export class Runtime {
   async announce(card, message) {
     const options = isQuick(card) ? card.questions[0].options : [];
     if (!options.length || options.length > CARD_LIMITS.buttons) return;
+    // A sentence does not fit a notice button.
+    if (options.some((option) => option.label.length > CARD_LIMITS.actionLabel)) return;
     if (!this.notices?.show || this.noticing) return;
     if (globalThis.document?.visibilityState === "visible") return;
     this.noticing = true;
@@ -2486,6 +2662,7 @@ export function cardMessage(React, runtime, ui, Markdown, codeBlocks) {
     font: "inherit",
     fontSize: "0.8125rem",
     lineHeight: 1.4,
+    textAlign: "left",
     cursor: "pointer",
   };
   const OPTION_ON = {
