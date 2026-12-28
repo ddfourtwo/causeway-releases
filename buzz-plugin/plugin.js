@@ -44,7 +44,7 @@ const REQUEST_MS = 60_000;
 const LAUNCH_CAP = 5;
 const LAUNCH_WINDOW_MS = 10 * 60_000;
 const OTHER = "\u0000other";
-/** Open outcome channels are filed into their focus-area workspaces; this is
+/** Registered channels are filed into their focus-area workspaces; this is
  * how often that is checked while Buzz runs. */
 const OUTCOME_MS = 60_000;
 /** Filed channel ids kept, so a tick does not file every channel it saw again. */
@@ -2145,7 +2145,7 @@ export function projectLister(host) {
   };
 }
 
-/* ---------------- outcome channels → focus-area workspaces ---------------- */
+/* ---------------- registered channels → focus-area workspaces ---------------- */
 
 const trimmed = (value) =>
   typeof value === "string" ? value.trim() : "";
@@ -2198,22 +2198,43 @@ export function mainFocusArea(description) {
   return match ? match[1].trim() || undefined : undefined;
 }
 
-/** Outcome and main channels this person can see on the relay, in the
- * daemon's shape. */
+/** The org registers a permanent team channel on the first description line.
+ * The following prose is not part of the registration. */
+function permanentFocusArea(channel) {
+  if (
+    (channel?.channelType !== "stream" && channel?.channelType !== "forum") ||
+    channel.archived ||
+    channel.metadataPending ||
+    channel.metadataCached ||
+    typeof channel.description !== "string"
+  ) return undefined;
+  const [firstLine] = channel.description.split(/[\r\n\u2028\u2029]/, 1);
+  const match = /^Persistent (?:loop|specialist|feed) · focus-area: ([^/\\\x00-\x1f\x7f]+)$/u.exec(firstLine);
+  return match?.[1].trim() || undefined;
+}
+
+/** Registered channels this person can see on the relay, in the daemon's shape. */
 export function relayOutcomeChannels(list) {
   const out = [];
   for (const channel of Array.isArray(list) ? list : []) {
     // A closed outcome's channel is archived, and the relay still lists it.
     if (channel?.archived) continue;
-    const focusArea =
-      outcomeFocusArea(channel?.description) ?? mainFocusArea(channel?.description);
+    const established =
+      outcomeFocusArea(channel?.description) ??
+      mainFocusArea(channel?.description);
+    const focusArea = established ?? permanentFocusArea(channel);
     const id = trimmed(channel?.id);
-    if (focusArea && id) out.push({ channel: id, agent: { focusArea } });
+    if (focusArea && id)
+      out.push({
+        channel: id,
+        agent: { focusArea },
+        ...(!established ? { permanent: true } : {}),
+      });
   }
   return out;
 }
 
-/** The open outcome channels grouped into one workspace's worth per focus area. */
+/** Registered channels grouped into one workspace's worth per focus area. */
 export function focusGroups(channels) {
   const groups = new Map();
   for (const channel of Array.isArray(channels) ? channels : []) {
@@ -2222,15 +2243,16 @@ export function focusGroups(channels) {
     if (!focus || !id) continue;
     let group = groups.get(focus.key);
     if (!group) {
-      group = { ...focus, channels: [] };
+      group = { ...focus, channels: [], permanentOnly: true };
       groups.set(focus.key, group);
     }
+    if (!channel.permanent) group.permanentOnly = false;
     group.channels.push(id);
   }
   return [...groups.values()];
 }
 
-/** Files the open outcome channels into the workspaces their focus areas name.
+/** Files the registered channels into the workspaces their focus areas name.
  *
  * Workspaces are an OPTIONAL host service: an app without one keeps running
  * agents and files nothing. The daemon lists the channels (the bridge joins
@@ -2325,9 +2347,8 @@ export class OutcomeFiler {
     return starting;
   }
 
-  /** This daemon's open outcome channels, plus every outcome channel the relay
-   * shows this person — those include channels agents on other machines opened,
-   * which this daemon never hears of. The daemon's entry wins on a duplicate. */
+  /** This daemon's open outcome channels, plus the registered channels the
+   * person's relay shows. The daemon's entry wins on a duplicate. */
   async channels() {
     let own = [];
     try {
@@ -2402,6 +2423,8 @@ export class OutcomeFiler {
       }
       for (const group of groups) {
         const same = this.named(list ?? [], group.name);
+        // A permanent room can join an existing focus area, not enroll one.
+        if (group.permanentOnly && !same.length) continue;
         // Duplicates are emptied into the first once per set, so a channel the
         // person moves afterwards is left where they put it.
         const merge =
@@ -3608,6 +3631,16 @@ export function apply(ctx) {
   const ui = service("ui");
   runtime.notices = service("notices");
   runtime.relay = service("relay");
+  const rows = service("sidebarRows");
+  if (rows?.prefixes === true)
+    rows.register({
+      version: 1,
+      id: "persistent-channel-prefix",
+      prefix: (row) =>
+        row.kind === "team" && permanentFocusArea(row.channel)
+          ? { icon: "⚓", label: "Permanent channel" }
+          : undefined,
+    });
   // Read rather than injected: a host without one of these must still get agents, and
   // one with it gets the cards, the waiting list or the count. All of it is drawing and
   // reading, so it runs where `causeway-acp` cannot.
